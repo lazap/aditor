@@ -86,6 +86,19 @@ import {
 } from "../window";
 import { loadProjectState, saveProjectState, setWritable } from "../projects";
 import { worktreeCreate, worktreeLabel, type WorktreeInfo } from "../worktree/api";
+import { Backlog } from "./Backlog";
+import { TaskCapture } from "./TaskCapture";
+import { TaskView } from "./TaskView";
+import { TaskReview } from "./TaskReview";
+import type { TaskCard } from "./InsightPanel";
+import {
+  isTaskTab,
+  REVIEW_TAB,
+  STATUS_GLYPH,
+  TASK_TAB,
+  useBacklog,
+} from "../tasks/api";
+import { useTaskActions, type TaskHost, type TaskSeed } from "../tasks/useTaskActions";
 
 /** How long a watcher-touched path stays accented. */
 const RECENT_MS = 8000;
@@ -109,6 +122,8 @@ export interface ViewApi {
   handlers: Handlers;
   /** Type a finished prompt into the session on screen. */
   insertPrompt(text: string): void;
+  /** Start, resume or show a backlog task's session here. */
+  runTask(seed: TaskSeed): void;
 }
 
 /** One agent CLI in this project, behind its own session tab. */
@@ -133,6 +148,12 @@ interface Session {
   attention?: Attention;
   /** A run configuration's process rather than an agent: `agentId` is "run". */
   run?: RunSession;
+  /** A backlog task's run: the task it implements. */
+  task?: { root: string; id: string };
+  /** The id a new Claude Code session takes, fixed before it spawns. */
+  sessionId?: string;
+  /** A new session's first message. */
+  prompt?: string;
 }
 
 /** What a run tab runs. The spec is fixed per launch, so a rerun picks up an
@@ -218,6 +239,17 @@ const GitIcon = () => (
   </svg>
 );
 
+/** A stack of cards with a tick: work waiting to be done. */
+const BacklogIcon = () => (
+  <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"
+    strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" focusable="false"
+    aria-hidden="true">
+    <rect x="2" y="2.5" width="12" height="3.5" rx="0.75" />
+    <rect x="2" y="9" width="12" height="4.5" rx="0.75" />
+    <path d="M4.5 11.25l1 1 2-2" />
+  </svg>
+);
+
 interface Props {
   /** Canonical workspace root, as `open_workspace` returned it. Never changes
    *  for a mounted view: App keys each view by it. */
@@ -244,6 +276,10 @@ interface Props {
   worktree: WorktreeInfo | null;
   /** Open a worktree just made from this project as a tab of its own. */
   onOpenWorktree(info: WorktreeInfo): void;
+  /** What the window does for a backlog task's run. */
+  taskHost: TaskHost;
+  /** The task session this tab was opened to run, once, if any. */
+  takeSeed(root: string): TaskSeed | null;
 }
 
 /**
@@ -267,9 +303,15 @@ export function ProjectView({
   onAttention,
   worktree,
   onOpenWorktree,
+  taskHost,
+  takeSeed,
 }: Props) {
   // What the project remembers, read once: this view lives as long as its tab.
-  const [saved] = useState(() => loadProjectState(root));
+  const [saved] = useState(() => {
+    const state = loadProjectState(root);
+    // A task's tab is not reopened with the project.
+    return isTaskTab(state.openFile) ? { ...state, openFile: null } : state;
+  });
   /** Agent to start: the project's, else the last one used anywhere. */
   const [agentPref, setAgentPref] = useState<string | null>(
     () => saved.lastAgent ?? settings().lastAgent,
@@ -391,7 +433,16 @@ export function ProjectView({
   const watchClaude = sessions.some((s) => s.agentId === "claude");
 
   const addSession = useCallback(
-    (agent: AgentInfo, resume?: { id: string; title?: string }) => {
+    (
+      agent: AgentInfo,
+      opts?: {
+        resume?: string;
+        title?: string;
+        task?: Session["task"];
+        sessionId?: string;
+        prompt?: string;
+      },
+    ) => {
       const key = nextKey.current++;
       setSessions((prev) => {
         const n = Math.max(0, ...prev.filter((s) => s.agentId === agent.id).map((s) => s.n)) + 1;
@@ -403,8 +454,11 @@ export function ProjectView({
             n,
             generation: 0,
             exitCode: undefined,
-            resumeId: resume?.id,
-            title: resume?.title,
+            resumeId: opts?.resume,
+            title: opts?.title,
+            task: opts?.task,
+            sessionId: opts?.sessionId,
+            prompt: opts?.prompt,
           },
         ];
       });
@@ -418,9 +472,22 @@ export function ProjectView({
   useEffect(() => {
     if (seeded.current || agents.length === 0) return;
     seeded.current = true;
+    // A worktree opened for a task's run starts that run's session instead.
+    const seed = takeSeed(root);
+    const claude = agents.find((a) => a.id === "claude" && a.available);
+    if (seed && claude) {
+      addSession(claude, {
+        resume: seed.resume,
+        title: seed.title,
+        task: seed.task,
+        sessionId: seed.sessionId,
+        prompt: seed.prompt,
+      });
+      return;
+    }
     const agent = resolveAgent(agentPref);
     if (agent) addSession(agent);
-  }, [agents, agentPref, resolveAgent, addSession]);
+  }, [agents, agentPref, resolveAgent, addSession, takeSeed, root]);
 
   useEffect(() => onRunning(root, running), [root, running, onRunning]);
 
@@ -769,7 +836,7 @@ export function ProjectView({
         });
         if (!r) return;
       }
-      addSession(claude, { id: summary.id, title: summary.title ?? undefined });
+      addSession(claude, { resume: summary.id, title: summary.title ?? undefined });
     },
     [sessions, agents, ask, addSession, showToast],
   );
@@ -788,7 +855,20 @@ export function ProjectView({
     setSessions((prev) =>
       prev.map((s) =>
         s.key === key
-          ? { ...s, generation: s.generation + 1, exitCode: undefined, status: undefined, attention: undefined }
+          ? {
+              ...s,
+              generation: s.generation + 1,
+              exitCode: undefined,
+              status: undefined,
+              attention: undefined,
+              // A task's session continues: its id is taken now, and its
+              // prompt was already given.
+              ...(s.task && {
+                resumeId: s.resumeId ?? s.sessionId,
+                sessionId: undefined,
+                prompt: undefined,
+              }),
+            }
           : s,
       ),
     );
@@ -1424,6 +1504,150 @@ export function ProjectView({
     [root, repo?.branch, checkout, newBranch, runGit, showToast, pull, openPush, ask],
   );
 
+  // ------------------------------------------------------------- backlog ---
+
+  /** Whose backlog this is: a worktree's tasks are its main checkout's. */
+  const taskRoot = worktree?.main ?? root;
+  const backlog = useBacklog(taskRoot);
+  const claude = agents.find((a) => a.id === "claude" && a.available) ?? null;
+  const [capturing, setCapturing] = useState(false);
+  const [backlogFocus, setBacklogFocus] = useState(0);
+  const tasks = useTaskActions({
+    taskRoot,
+    byId: backlog.byId,
+    claude,
+    host: taskHost,
+    ask,
+    showToast,
+  });
+  const needsYou = backlog.tasks.filter((t) => t.status === "needs_you").length;
+
+  /** A task, or its review, in a tab beside the sessions and files. */
+  const openTaskTab = useCallback((kind: "task" | "review", id: string) => {
+    const path = (kind === "task" ? TASK_TAB : REVIEW_TAB) + id;
+    setFileTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
+    setTabLine(null);
+    setFileShown(path);
+    setTabFocus((t) => t + 1);
+  }, []);
+
+  /** Close a task's tabs, once it is gone. */
+  const dropTaskTabs = useCallback(
+    (id: string) => {
+      const gone = [TASK_TAB + id, REVIEW_TAB + id];
+      setFileTabs((prev) => prev.filter((p) => !gone.includes(p)));
+      if (fileShown !== null && gone.includes(fileShown)) setFileShown(null);
+    },
+    [fileShown],
+  );
+
+  /** Start, resume or show a task's session in this project. */
+  const runTask = useCallback(
+    (seed: TaskSeed) => {
+      const id = seed.resume ?? seed.sessionId;
+      const mine = sessionsRef.current.find(
+        (s) => s.task && id && (s.sessionId === id || s.resumeId === id),
+      );
+      if (mine) {
+        if (mine.exitCode !== undefined) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.key === mine.key
+                ? {
+                    ...s,
+                    resumeId: id,
+                    sessionId: undefined,
+                    prompt: seed.prompt,
+                    generation: s.generation + 1,
+                    exitCode: undefined,
+                    status: undefined,
+                    attention: undefined,
+                  }
+                : s,
+            ),
+          );
+        }
+        setFileShown(null);
+        setActiveKey(mine.key);
+        setAgentFocus((t) => t + 1);
+        return;
+      }
+      if (!claude) {
+        showToast("Tasks run in Claude Code, which is not installed.", "error");
+        return;
+      }
+      addSession(claude, {
+        resume: seed.resume,
+        title: seed.title,
+        task: seed.task,
+        sessionId: seed.sessionId,
+        prompt: seed.prompt,
+      });
+    },
+    [claude, addSession, showToast],
+  );
+
+  const trashTask = useCallback(
+    async (id: string) => {
+      if (await tasks.trash(id)) dropTaskTabs(id);
+    },
+    [tasks, dropTaskTabs],
+  );
+
+  /** The task behind the session on screen, for the agent panel's card. */
+  const taskCard: TaskCard | null = (() => {
+    const t = current?.task && backlog.byId.get(current.task.id);
+    const session = current?.resumeId ?? current?.sessionId;
+    if (!t || !session) return null;
+    return { task: t, sessionId: session, onOpen: () => openTaskTab("task", t.id) };
+  })();
+
+  /** A task or review tab's contents. */
+  const taskTab = (tab: string) => {
+    const review = tab.startsWith(REVIEW_TAB);
+    const id = tab.slice((review ? REVIEW_TAB : TASK_TAB).length);
+    const t = backlog.byId.get(id);
+    if (!t) {
+      return <div className="empty">This task is no longer in the backlog.</div>;
+    }
+    if (review) {
+      return (
+        <TaskReview
+          root={taskRoot}
+          task={t}
+          refreshToken={backlog.version}
+          onMerge={() => tasks.merge(id)}
+          onSendBack={(feedback) => tasks.sendBack(id, feedback)}
+          onDiscard={() => tasks.discard(id)}
+          onOpenSession={() => void tasks.openSession(id)}
+        />
+      );
+    }
+    return (
+      <TaskView
+        task={t}
+        live={!!backlog.live[id]}
+        canStart={!!claude}
+        focusToken={tabFocus}
+        onCheck={(at, done) => tasks.update(id, { check: { at, done } })}
+        onSetStatus={(status) => tasks.update(id, { status })}
+        onSetPriority={(priority) => tasks.update(id, { priority })}
+        onStart={(mode) => void tasks.start(id, mode)}
+        onEdit={() => {
+          if (!t.file.startsWith(`${root}/`)) {
+            showToast("Edit this task from its project's own tab.", "error");
+            return;
+          }
+          setWritable(root, t.file, true);
+          openPathRef.current(t.file, "file");
+        }}
+        onReview={() => openTaskTab("review", id)}
+        onOpenSession={() => void tasks.openSession(id)}
+        onOpenFile={(rel) => openPathRef.current(`${root}/${rel}`, "file")}
+      />
+    );
+  };
+
   // ----------------------------------------------------------- commands ---
 
   // Git needs a repo to act on; outside one a silent no-op would read as broken.
@@ -1459,6 +1683,11 @@ export function ProjectView({
       setRailTab("git");
       setGitFocus((t) => t + 1);
     },
+    "focus.backlog": () => {
+      setRailTab("backlog");
+      setBacklogFocus((t) => t + 1);
+    },
+    "task.new": () => setCapturing(true),
     "focus.agent": () => setAgentFocus((t) => t + 1),
     "file.new": () => void newFile(),
     "find.files": () => setFinding("files"),
@@ -1597,7 +1826,7 @@ export function ProjectView({
 
   // Handlers close over this render's state, so they are republished every
   // render; App reads them through a ref, the way the menu always has.
-  useEffect(() => register(root, { handlers: commands, insertPrompt }));
+  useEffect(() => register(root, { handlers: commands, insertPrompt, runTask }));
   useEffect(() => () => register(root, null), [root, register]);
 
   // ----------------------------------------------------------------- files ---
@@ -1898,16 +2127,31 @@ export function ProjectView({
 
   const changedPaths = useMemo(() => (repo?.files ?? []).map((f) => f.path), [repo]);
 
-  const tabs: SessionTab[] = sessions.map((s) => ({
-    key: s.key,
-    label: sessionLabel(s),
-    exited: s.exitCode !== undefined,
-    busy: s.status === "busy",
-    attention: s.attention ?? null,
-  }));
+  const tabs: SessionTab[] = sessions.map((s) => {
+    const t = s.task && backlog.byId.get(s.task.id);
+    return {
+      key: s.key,
+      label: sessionLabel(s),
+      exited: s.exitCode !== undefined,
+      busy: s.status === "busy",
+      attention: s.attention ?? null,
+      task: t ? { glyph: STATUS_GLYPH[t.status], status: t.status, title: t.title } : undefined,
+    };
+  });
 
   // Two tabs on the same name say which folder each is from.
   const fileTabItems: FileTab[] = fileTabs.map((path) => {
+    if (isTaskTab(path)) {
+      const review = path.startsWith(REVIEW_TAB);
+      const t = backlog.byId.get(path.slice((review ? REVIEW_TAB : TASK_TAB).length));
+      const title = t?.title ?? "Task";
+      return {
+        path,
+        label: tabTitle(review ? `Review: ${title}` : title),
+        title: review ? `Review: ${title}` : title,
+        glyph: { text: review ? "◇" : t ? STATUS_GLYPH[t.status] : "○", status: review ? "review" : (t?.status ?? "todo") },
+      };
+    }
     const name = path.slice(path.lastIndexOf("/") + 1);
     const rel = path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
     const twin = fileTabs.some((o) => o !== path && o.endsWith(`/${name}`));
@@ -1973,7 +2217,10 @@ export function ProjectView({
         {sessions.length === 0 && fileShown === null && (
           <EmptyTerminal agents={agents} seeded={seeded.current} onStart={startSession} />
         )}
-        {fileShown !== null && (
+        {fileShown !== null && isTaskTab(fileShown) && (
+          <div className="session-pane file-pane task-pane">{taskTab(fileShown)}</div>
+        )}
+        {fileShown !== null && !isTaskTab(fileShown) && (
           <div className="session-pane file-pane">
             <BottomPane
               root={root}
@@ -2081,6 +2328,21 @@ export function ProjectView({
               )}
             </button>
             <button
+              className="rail-tab"
+              role="tab"
+              aria-selected={railTab === "backlog"}
+              aria-label="Backlog"
+              title={chordHint("Backlog", "focus.backlog")}
+              onClick={() => setRailTab("backlog")}
+            >
+              <BacklogIcon />
+              {needsYou > 0 && (
+                <span className="rail-tab-badge" data-tone="attention">
+                  {needsYou}
+                </span>
+              )}
+            </button>
+            <button
               className="rail-tab rail-action"
               aria-label="New file"
               title={chordHint("New file", "file.new")}
@@ -2143,6 +2405,27 @@ export function ProjectView({
                 onAbort={abortOperation}
                 request={listRequest}
                 onRequestUnhandled={listRequestUnhandled}
+              />
+            </div>
+            <div hidden={railTab !== "backlog"}>
+              <Backlog
+                tasks={backlog.tasks}
+                live={backlog.live}
+                error={backlog.error}
+                selected={
+                  fileShown && isTaskTab(fileShown)
+                    ? fileShown.slice((fileShown.startsWith(REVIEW_TAB) ? REVIEW_TAB : TASK_TAB).length)
+                    : null
+                }
+                focusToken={backlogFocus}
+                canStart={!!claude}
+                onNew={() => setCapturing(true)}
+                onOpen={(id) => openTaskTab("task", id)}
+                onStart={(id, background) => void tasks.start(id, { background, fresh: false })}
+                onReview={(id) => openTaskTab("review", id)}
+                onOpenSession={(id) => void tasks.openSession(id)}
+                onSetStatus={(id, status) => tasks.update(id, { status })}
+                onTrash={(id) => void trashTask(id)}
               />
             </div>
           </div>
@@ -2226,6 +2509,7 @@ export function ProjectView({
                 onAccountChanged={() => setAgentsToken((t) => t + 1)}
                 onResume={(s) => void resumeSession(s)}
                 onClose={toggleInsight}
+                task={taskCard}
               />
             </aside>
           </>
@@ -2262,6 +2546,16 @@ export function ProjectView({
         />
       )}
       {pushing && <PushDialog root={root} onPush={push} onCancel={() => setPushing(false)} />}
+      {capturing && (
+        <TaskCapture
+          onAdd={async (title, detail, open) => {
+            const t = await tasks.create(title, detail);
+            if (open) openTaskTab("task", t.id);
+            else showToast(`Added “${t.title}” to the backlog.`);
+          }}
+          onClose={() => setCapturing(false)}
+        />
+      )}
       {dialogs}
     </div>
   );
@@ -2326,6 +2620,10 @@ function SessionPane({
         command={agent?.command ?? null}
         cwd={cwd}
         resume={session.resumeId}
+        sessionId={session.sessionId}
+        prompt={session.prompt}
+        taskRoot={session.task?.root}
+        taskId={session.task?.id}
         run={session.run?.spec}
         generation={session.generation}
         focusToken={focusToken}

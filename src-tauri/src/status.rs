@@ -188,6 +188,7 @@ fn scan(app: &AppHandle) {
             }
         }
         last.insert(id.clone(), status.clone());
+        crate::tasks::on_status(app, &id, &status);
         let _ = app.emit_to(
             windows[&id].as_str(),
             "pty://status",

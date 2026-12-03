@@ -73,6 +73,8 @@ struct TasksEvent<'a> {
 /// A question on screen, waiting for the user.
 struct Pending {
     pty: String,
+    /// "ask", "review" or "run": which kind of card it is.
+    kind: String,
     /// The window showing it; only that window may answer, and it is told
     /// when the question is withdrawn.
     window: String,
@@ -136,6 +138,26 @@ impl McpServer {
     /// open was interrupted -- the user pressed Esc on the tool call.
     pub fn abandon(&self, pty: &str) {
         self.inner.withdraw(pty);
+    }
+
+    /// Answer the review `pty` is waiting on, if it is waiting on one: Send back
+    /// from a task's review tab. The card showing it is withdrawn.
+    pub fn answer_review(&self, pty: &str, answer: Value) -> bool {
+        let found = {
+            let mut pending = self.inner.pending.lock().unwrap();
+            let id = pending
+                .iter()
+                .find(|(_, p)| p.pty == pty && p.kind == "review")
+                .map(|(id, _)| id.clone());
+            id.and_then(|id| pending.remove_entry(&id))
+        };
+        let Some((request_id, p)) = found else { return false };
+        let _ = self.inner.app.emit_to(
+            p.window.as_str(),
+            "mcp://prompt-cancel",
+            json!({ "requestId": request_id }),
+        );
+        p.answer.send(answer).is_ok()
     }
 
     /// Forget a pane's tasks, and withdraw its questions, once its agent is gone.
@@ -251,6 +273,11 @@ fn handle(inner: &Inner, mut req: Request) {
                 list_runs_tool(),
                 read_run_output_tool(),
                 start_run_tool(),
+                get_task_tool(),
+                update_task_tool(),
+                add_task_note_tool(),
+                create_task_tool(),
+                list_tasks_tool(),
             ] }),
         ),
         "tools/call" => rpc_result(id, call_tool(inner, &pty, &msg["params"])),
@@ -433,6 +460,99 @@ fn start_run_tool() -> Value {
     })
 }
 
+fn get_task_tool() -> Value {
+    json!({
+        "name": "get_task",
+        "description": "Read a task from the project's backlog in Aditor, as its markdown file: \
+            the one this session is implementing when no id is given.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "A task id, as list_tasks gives it; omit for your own task" },
+            },
+        },
+    })
+}
+
+fn update_task_tool() -> Value {
+    json!({
+        "name": "update_task",
+        "description": "Update the backlog task this session is implementing: tick its \
+            acceptance criteria as you meet them, and set its status to needs_you when you \
+            are blocked on the user or review when the work is ready. You cannot mark it \
+            done; the user does that when they merge it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Omit for your own task" },
+                "criteria": {
+                    "type": "array",
+                    "description": "Acceptance criteria to tick or untick, by their 0-based position in the task's list",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": { "type": "integer", "minimum": 0 },
+                            "done": { "type": "boolean" },
+                        },
+                        "required": ["index", "done"],
+                    },
+                },
+                "status": { "type": "string", "enum": ["in_progress", "needs_you", "review"] },
+            },
+        },
+    })
+}
+
+fn add_task_note_tool() -> Value {
+    json!({
+        "name": "add_task_note",
+        "description": "Add a note for the reviewer to the backlog task this session is \
+            implementing: a decision you made, something you could not do, a caveat. It is \
+            appended, timestamped, under the task's Notes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "One or two sentences" },
+                "id": { "type": "string", "description": "Omit for your own task" },
+            },
+            "required": ["text"],
+        },
+    })
+}
+
+fn create_task_tool() -> Value {
+    json!({
+        "name": "create_task",
+        "description": "File a new task in the project's backlog in Aditor -- a problem you \
+            noticed that is not part of what you are doing (a flaky test, a missing migration), \
+            or one piece of a larger task split up. The user confirms it first. Use it instead \
+            of fixing unrelated problems or leaving them in the terminal.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "Short, like an issue title" },
+                "body": { "type": "string", "description": "Markdown: what is wrong or wanted, and where. Sections ## Goal, ## Context, ## Acceptance criteria (as - [ ] items) and ## Relevant files are the convention." },
+                "labels": { "type": "array", "items": { "type": "string" } },
+            },
+            "required": ["title"],
+        },
+    })
+}
+
+fn list_tasks_tool() -> Value {
+    json!({
+        "name": "list_tasks",
+        "description": "List the tasks in the project's backlog in Aditor: ids, statuses and \
+            titles. Check it before create_task, so you do not file a duplicate.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["todo", "in_progress", "needs_you", "review", "done", "abandoned"] },
+            },
+        },
+    })
+}
+
 /// `path` from the agent, as an absolute path inside the folder its PTY runs in.
 fn resolve(cwd: &Path, path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
@@ -466,6 +586,11 @@ fn call_tool(inner: &Inner, pty: &str, params: &Value) -> Value {
         "list_runs" => list_runs(inner, pty),
         "read_run_output" => read_run_output(inner, pty, args),
         "start_run" => start_run(inner, pty, args),
+        "get_task" => get_task(inner, pty, args),
+        "update_task" => update_task(inner, pty, args),
+        "add_task_note" => add_task_note(inner, pty, args),
+        "create_task" => create_task(inner, pty, args),
+        "list_tasks" => list_tasks(inner, pty, args),
         _ => Err("Unknown tool.".to_string()),
     };
     match result {
@@ -529,7 +654,7 @@ fn ask(inner: &Inner, pty: &str, kind: &str, mut prompt: Value) -> Result<Value,
     let (tx, rx) = channel();
     inner.pending.lock().unwrap().insert(
         request_id.clone(),
-        Pending { pty: pty.to_string(), window: window.clone(), answer: tx },
+        Pending { pty: pty.to_string(), kind: kind.to_string(), window: window.clone(), answer: tx },
     );
     prompt["requestId"] = json!(request_id);
     prompt["id"] = json!(pty);
@@ -539,12 +664,34 @@ fn ask(inner: &Inner, pty: &str, kind: &str, mut prompt: Value) -> Result<Value,
         inner.pending.lock().unwrap().remove(&request_id);
         return Err(e.to_string());
     }
+    // A task run waiting on the user says so in the backlog.
+    if kind == "review" {
+        crate::tasks::on_review(&inner.app, pty, None);
+    } else {
+        crate::tasks::on_question(&inner.app, pty, true);
+    }
+    let result = wait_answer(inner, &window, &request_id, rx);
+    if kind == "review" {
+        let decision = result.as_ref().ok().and_then(|a| a["decision"].as_str());
+        crate::tasks::on_review(&inner.app, pty, decision);
+    } else {
+        crate::tasks::on_question(&inner.app, pty, false);
+    }
+    result
+}
+
+fn wait_answer(
+    inner: &Inner,
+    window: &str,
+    request_id: &str,
+    rx: std::sync::mpsc::Receiver<Value>,
+) -> Result<Value, String> {
     match rx.recv_timeout(PROMPT_TIMEOUT) {
         Ok(answer) => Ok(answer),
         Err(RecvTimeoutError::Timeout) => {
-            if inner.pending.lock().unwrap().remove(&request_id).is_some() {
+            if inner.pending.lock().unwrap().remove(request_id).is_some() {
                 let _ = inner.app.emit_to(
-                    window.as_str(),
+                    window,
                     "mcp://prompt-cancel",
                     json!({ "requestId": request_id }),
                 );
@@ -807,6 +954,87 @@ fn start_run(inner: &Inner, pty: &str, args: &Value) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// The project a session's task tools act on, and the task it is implementing.
+fn task_scope(inner: &Inner, pty: &str) -> Result<(PathBuf, Option<String>), String> {
+    if let Some((root, id)) = crate::tasks::linked(&inner.app, pty) {
+        return Ok((root, Some(id)));
+    }
+    let (_, cwd) = owner(inner, pty)?;
+    Ok((crate::tasks::project_of(&cwd), None))
+}
+
+/// The task an agent named, else its own.
+fn which_task(inner: &Inner, pty: &str, args: &Value) -> Result<(PathBuf, String), String> {
+    let (root, own) = task_scope(inner, pty)?;
+    match args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => Ok((root, id.to_string())),
+        None => own.map(|id| (root, id)).ok_or_else(|| {
+            "This session is not implementing a backlog task; pass the task's `id` (list_tasks \
+            gives them)."
+                .to_string()
+        }),
+    }
+}
+
+fn get_task(inner: &Inner, pty: &str, args: &Value) -> Result<String, String> {
+    let (root, id) = which_task(inner, pty, args)?;
+    crate::tasks::task_text(&root, &id)
+}
+
+fn update_task(inner: &Inner, pty: &str, args: &Value) -> Result<String, String> {
+    let (root, id) = which_task(inner, pty, args)?;
+    crate::tasks::agent_update(&inner.app, pty, &root, &id, args)
+}
+
+fn add_task_note(inner: &Inner, pty: &str, args: &Value) -> Result<String, String> {
+    let text = args["text"].as_str().ok_or("`text` is required.")?;
+    let (root, id) = which_task(inner, pty, args)?;
+    crate::tasks::agent_note(&inner.app, &root, &id, text)
+}
+
+fn create_task(inner: &Inner, pty: &str, args: &Value) -> Result<String, String> {
+    let title = args["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or("`title` is required.")?;
+    let (root, own) = task_scope(inner, pty)?;
+    let body = args["body"].as_str().unwrap_or("").trim();
+    let excerpt: String = body.chars().take(400).collect();
+    let more = if body.chars().count() > 400 { "…" } else { "" };
+    let question = if excerpt.is_empty() {
+        format!("Add a task to the backlog?\n\n{title}")
+    } else {
+        format!("Add a task to the backlog?\n\n{title}\n\n{excerpt}{more}")
+    };
+    let answer = ask(
+        inner,
+        pty,
+        "ask",
+        json!({
+            "question": question,
+            "options": [
+                { "label": "Add to backlog", "description": null },
+                { "label": "Don't add", "description": null },
+            ],
+            "multiSelect": false,
+            "allowOther": false,
+        }),
+    )?;
+    let picked = answer["selected"].as_array().and_then(|a| a.first()).and_then(Value::as_str);
+    if picked != Some("Add to backlog") {
+        return Ok("The user chose not to add the task. Carry on without it.".to_string());
+    }
+    let task = crate::tasks::agent_create(&inner.app, &root, args, own)?;
+    let v = serde_json::to_value(&task).unwrap_or_default();
+    Ok(format!(
+        "Added task {} to the backlog ({}).",
+        v["id"].as_str().unwrap_or("?"),
+        v["file"].as_str().unwrap_or("")
+    ))
+}
+
+fn list_tasks(inner: &Inner, pty: &str, args: &Value) -> Result<String, String> {
+    let (root, _) = task_scope(inner, pty)?;
+    Ok(crate::tasks::agent_list(&root, args["status"].as_str()))
 }
 
 /// The user answered question `request_id`. Only the window it was shown in

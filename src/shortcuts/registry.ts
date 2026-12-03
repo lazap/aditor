@@ -13,6 +13,8 @@ export type CommandId =
   | "focus.files"
   | "focus.agent"
   | "focus.git"
+  | "focus.backlog"
+  | "task.new"
   | "focus.agentInfo"
   | "focus.agentTasks"
   | "focus.agentSubagents"
@@ -96,6 +98,16 @@ export const COMMANDS: readonly ShortcutCommand[] = [
     chord: "mod+shift+c",
     other: "mod+shift+g",
     label: "Focus git changes",
+  },
+  // B for the Backlog, the rail's third panel; J, beside it, for a new task
+  // where Ctrl+Shift+N is Find file.
+  { id: "focus.backlog", group: "Focus", chord: "mod+shift+b", label: "Focus backlog" },
+  {
+    id: "task.new",
+    group: "Prompt",
+    chord: "mod+shift+n",
+    other: "mod+shift+j",
+    label: "New backlog task…",
   },
   // Ctrl+` is where an editor's terminal lives elsewhere.
   { id: "focus.agent", group: "Focus", chord: "mod+e", other: "mod+`", label: "Focus agent" },

@@ -29,6 +29,7 @@ import {
 } from "./window";
 import { forgetProject, loadRecents, rememberProject, type RecentProject } from "./projects";
 import { worktreeInfo, worktreeLabel, worktreeRemove, type WorktreeInfo } from "./worktree/api";
+import type { TaskHost, TaskSeed } from "./tasks/useTaskActions";
 
 /** Keeps the rail and the terminal both usable. */
 const INSIGHT_MIN = 220;
@@ -261,9 +262,10 @@ export default function App() {
 
   // ------------------------------------------------------------ projects ---
 
-  /** Open `path` as a tab here, or switch to it if it already is one. */
+  /** Open `path` as a tab here, or switch to it if it already is one --
+   *  unless `background`, which leaves the tab on screen where it is. */
   const openInTab = useCallback(
-    async (path: string) => {
+    async (path: string, background = false) => {
       let root: string;
       try {
         root = await openWorkspace(path);
@@ -284,7 +286,7 @@ export default function App() {
       setPickError(null);
       setPending(null);
       setTabs((prev) => (prev.includes(root) ? prev : [...prev, root]));
-      setActiveTab(root);
+      if (!background || activeTabRef.current === null) setActiveTab(root);
       setPicking(false);
     },
     [ensureGrown],
@@ -344,6 +346,66 @@ export default function App() {
         .catch(() => {});
     }
   }, [tabs]);
+
+  // ------------------------------------------------------------- tasks ---
+
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  /** Worktree root -> the task session its tab opens with. */
+  const seeds = useRef(new Map<string, TaskSeed>());
+  const takeSeed = useCallback((root: string) => {
+    const seed = seeds.current.get(root) ?? null;
+    seeds.current.delete(root);
+    return seed;
+  }, []);
+
+  /** Close a tab without asking, as a merged or discarded run's worktree goes. */
+  const closeQuietly = useCallback(
+    async (root: string) => {
+      if (!tabsRef.current.includes(root)) return;
+      const at = tabsRef.current.indexOf(root);
+      const rest = tabsRef.current.filter((t) => t !== root);
+      setTabs((prev) => prev.filter((t) => t !== root));
+      setActiveTab((cur) => (cur === root ? (rest[Math.min(at, rest.length - 1)] ?? null) : cur));
+      onRunning(root, false);
+      await closeWorkspace(root).catch(() => {});
+      // The tab's agents are killed as it unmounts; give them a moment to go
+      // before their folder does.
+      await new Promise((r) => setTimeout(r, 400));
+    },
+    [onRunning],
+  );
+
+  const taskHost: TaskHost = useMemo(() => {
+    const runInWorktree = (info: WorktreeInfo, seed: TaskSeed, background: boolean) => {
+      setWorktrees((prev) => new Map(prev).set(info.path, info));
+      probed.current.add(info.path);
+      const open = views.current.get(info.path);
+      if (tabsRef.current.includes(info.path) && open) {
+        open.runTask(seed);
+        if (!background) setActiveTab(info.path);
+        return;
+      }
+      seeds.current.set(info.path, seed);
+      void openInTab(info.path, background);
+    };
+    return {
+      runInWorktree,
+      async showRun(path, seed) {
+        const open = views.current.get(path);
+        if (tabsRef.current.includes(path) && open) {
+          open.runTask(seed);
+          setActiveTab(path);
+          return true;
+        }
+        const info = await worktreeInfo(path).catch(() => null);
+        if (!info) return false;
+        runInWorktree(info, seed, false);
+        return true;
+      },
+      closeQuietly,
+    };
+  }, [openInTab, closeQuietly]);
 
   const tabLabels = useMemo(
     () => new Map([...worktrees].map(([root, w]) => [root, worktreeLabel(w)])),
@@ -609,6 +671,8 @@ export default function App() {
             onAttention={onAttention}
             worktree={worktrees.get(root) ?? null}
             onOpenWorktree={openWorktree}
+            taskHost={taskHost}
+            takeSeed={takeSeed}
           />
         ))}
       </div>

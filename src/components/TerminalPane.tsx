@@ -53,6 +53,12 @@ interface Props {
   cwd: string;
   /** A Claude Code session to continue, rather than starting a new one. */
   resume?: string;
+  /** The id a new Claude Code session takes, and its first message. */
+  sessionId?: string;
+  prompt?: string;
+  /** The backlog task the session implements, as its project root and id. */
+  taskRoot?: string;
+  taskId?: string;
   /**
    * Run this instead of `command`. Must keep its identity between renders:
    * like `command`, a new one respawns.
@@ -81,6 +87,10 @@ export function TerminalPane({
   command,
   cwd,
   resume,
+  sessionId,
+  prompt,
+  taskRoot,
+  taskId,
   run,
   generation,
   focusToken,
@@ -208,7 +218,18 @@ export function TerminalPane({
         const size = { cols: term.cols, rows: term.rows };
         const id = run
           ? await ptyRun({ ...run, ...size }, onEvent)
-          : await ptySpawn({ command, cwd, ...size, resume }, onEvent);
+          : await ptySpawn(
+              {
+                command,
+                cwd,
+                ...size,
+                resume,
+                sessionId,
+                prompt,
+                task: taskRoot && taskId ? { root: taskRoot, id: taskId } : null,
+              },
+              onEvent,
+            );
         if (disposed) {
           void ptyKill(id);
           return;
@@ -270,7 +291,7 @@ export function TerminalPane({
       setLiveTerm(null);
       term.dispose();
     };
-  }, [command, cwd, resume, run, generation, onExit]);
+  }, [command, cwd, resume, sessionId, prompt, taskRoot, taskId, run, generation, onExit]);
 
   // Separate from the spawn effect for the same reason as focus below: turning
   // the setting on or off adds or drops the provider on the live terminal and

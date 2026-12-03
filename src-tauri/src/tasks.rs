@@ -1,0 +1,1823 @@
+//! The Backlog: a project's tasks, each a markdown file with frontmatter in
+//! `<project>/.aditor/tasks/`, and the runs that implement them -- a worktree,
+//! a branch and a Claude Code session each -- in a store of the machine's own,
+//! `~/.aditor/projects/<hash>/runs.json`.
+//!
+//! What is worth sharing goes in the repo; what only means something on this
+//! machine (session ids, worktree paths, cost) stays out of it, so it never
+//! lands in git history or conflicts between teammates.
+//!
+//! A task's status follows its live run: `pty.rs` links a PTY to its task when
+//! it spawns one, and the signals Aditor already has -- the agent's own status
+//! (`status.rs`), a question or review it is waiting on (`mcp.rs`), its exit --
+//! move the task along here. The file says the status at every step, so a
+//! task edited by hand, by the agent or by `git pull` reads the same way.
+//!
+//! The frontmatter parser is deliberately small: `key: value` lines, quoted
+//! strings and flow lists. Everything it does not understand is kept as it
+//! was, and the body is written back byte for byte when only the frontmatter
+//! changes.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use git2::{BranchType, Oid, Repository, StatusOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::fs::{workspace_root, Workspace};
+use crate::git::{run_git, text_diff, FileDiff};
+use crate::platform::{canonicalize, home_dir, path_string};
+use crate::worktree::{self, WorktreeInfo};
+
+/// Where a project's tasks live, relative to its root.
+const TASKS_DIR: &str = ".aditor/tasks";
+
+/// `tasks://changed`: a project's tasks or runs moved.
+const CHANGED: &str = "tasks://changed";
+
+/// Every status a task can have, in the order the PRD's flow takes them.
+const STATUSES: [&str; 6] = ["todo", "in_progress", "needs_you", "review", "done", "abandoned"];
+const PRIORITIES: [&str; 3] = ["low", "normal", "high"];
+
+/// How long a run `task_start` recorded may wait for its session to spawn
+/// before a listing counts it as one that never started.
+const START_GRACE: Duration = Duration::from_secs(120);
+
+/// The most files a review lists; a branch past this is not a review.
+const MAX_REVIEW_FILES: usize = 300;
+
+// ------------------------------------------------------------ frontmatter ---
+
+/// A task file split at its frontmatter: the lines between the `---` fences,
+/// as written, and everything after the closing fence, untouched.
+#[derive(Debug, Clone)]
+struct Doc {
+    front: Vec<String>,
+    body: String,
+}
+
+impl Doc {
+    fn parse(text: &str) -> Doc {
+        let mut lines = text.split_inclusive('\n');
+        if let Some(first) = lines.next() {
+            if first.trim_end() == "---" {
+                let mut front = Vec::new();
+                let mut consumed = first.len();
+                for line in lines {
+                    consumed += line.len();
+                    if line.trim_end() == "---" {
+                        return Doc { front, body: text[consumed..].to_string() };
+                    }
+                    front.push(line.trim_end_matches(['\r', '\n']).to_string());
+                }
+            }
+        }
+        // No frontmatter, or one never closed: it is all body.
+        Doc { front: Vec::new(), body: text.to_string() }
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::from("---\n");
+        for line in &self.front {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("---\n");
+        out.push_str(&self.body);
+        out
+    }
+
+    /// The line holding top-level `key`, if any.
+    fn line_of(&self, key: &str) -> Option<usize> {
+        self.front.iter().position(|l| {
+            l.strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
+    }
+
+    /// The raw value of top-level `key`, comment and all.
+    fn raw(&self, key: &str) -> Option<&str> {
+        let i = self.line_of(key)?;
+        Some(self.front[i][key.len() + 1..].trim())
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        let v = scalar(self.raw(key)?);
+        (!v.is_empty()).then_some(v)
+    }
+
+    /// A flow list `[a, b]`, or a block list of `- a` lines under the key.
+    fn list(&self, key: &str) -> Vec<String> {
+        let Some(i) = self.line_of(key) else { return Vec::new() };
+        let raw = self.front[i][key.len() + 1..].trim();
+        if raw.starts_with('[') {
+            return flow_list(raw);
+        }
+        self.front[i + 1..]
+            .iter()
+            .take_while(|l| l.starts_with(' ') || l.starts_with('\t') || l.starts_with('-'))
+            .filter_map(|l| l.trim().strip_prefix("- ").map(scalar))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// `parent.key` from an indented block under a top-level `parent:`.
+    fn nested(&self, parent: &str, key: &str) -> Option<String> {
+        let i = self.line_of(parent)?;
+        self.front[i + 1..]
+            .iter()
+            .take_while(|l| l.starts_with(' ') || l.starts_with('\t'))
+            .find_map(|l| {
+                let rest = l.trim().strip_prefix(key)?.strip_prefix(':')?;
+                Some(scalar(rest.trim()))
+            })
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Set top-level `key` to an already formatted YAML value, keeping a
+    /// trailing comment the line had. A block value under the key goes.
+    fn set(&mut self, key: &str, value: &str) {
+        let line = format!("{key}: {value}");
+        match self.line_of(key) {
+            Some(i) => {
+                let comment = comment_of(&self.front[i][key.len() + 1..]);
+                self.front[i] = match comment {
+                    Some(c) => format!("{line}  {c}"),
+                    None => line,
+                };
+                while self
+                    .front
+                    .get(i + 1)
+                    .is_some_and(|l| l.starts_with("  - ") || l.starts_with("- "))
+                {
+                    self.front.remove(i + 1);
+                }
+            }
+            None => self.front.push(line),
+        }
+    }
+}
+
+/// A trailing ` # comment` on a raw value, outside any quotes.
+fn comment_of(raw: &str) -> Option<&str> {
+    let mut quote: Option<char> = None;
+    let mut prev = ' ';
+    for (i, c) in raw.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' && prev.is_whitespace() => return Some(raw[i..].trim_end()),
+            None => {}
+        }
+        prev = c;
+    }
+    None
+}
+
+/// One YAML scalar as text: quoted or plain, comment dropped.
+fn scalar(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(o) => out.push(o),
+                    None => break,
+                },
+                _ => out.push(c),
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    let plain = match comment_of(raw) {
+        Some(c) => &raw[..raw.len() - c.len()],
+        None => raw,
+    };
+    let plain = plain.trim();
+    if plain == "~" || plain == "null" {
+        String::new()
+    } else {
+        plain.to_string()
+    }
+}
+
+/// `[a, "b, c", d]` -> its items.
+fn flow_list(raw: &str) -> Vec<String> {
+    let inner = raw.trim_start_matches('[');
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in inner.chars() {
+        match quote {
+            Some(q) => {
+                cur.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                ',' => items.push(std::mem::take(&mut cur)),
+                ']' => break,
+                _ => cur.push(c),
+            },
+        }
+    }
+    items.push(cur);
+    items.iter().map(|s| scalar(s)).filter(|s| !s.is_empty()).collect()
+}
+
+/// `s` as a YAML scalar: plain when that reads back the same, else quoted.
+fn yaml_str(s: &str) -> String {
+    let plain_ok = !s.is_empty()
+        && s.trim() == s
+        && !s.starts_with(|c: char| "-?:,[]{}#&*!|>'\"%@`".contains(c))
+        && !s.contains(": ")
+        && !s.contains(" #")
+        && !s.ends_with(':')
+        && !s.contains(['\n', '\r', '\t'])
+        && !matches!(s.to_ascii_lowercase().as_str(), "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~")
+        && s.parse::<f64>().is_err();
+    if plain_ok {
+        s.to_string()
+    } else {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t");
+        format!("\"{escaped}\"")
+    }
+}
+
+fn yaml_list(items: &[String]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|s| {
+            let v = yaml_str(s);
+            if !v.starts_with('"') && s.contains([',', '[', ']']) {
+                format!("\"{s}\"")
+            } else {
+                v
+            }
+        })
+        .collect();
+    format!("[{}]", parts.join(", "))
+}
+
+// ------------------------------------------------------------------ body ---
+
+/// A checkbox list item in the body: which line, whether ticked, its text,
+/// and whether it sits under an Acceptance criteria heading.
+struct Checkbox {
+    line: usize,
+    done: bool,
+    text: String,
+    criterion: bool,
+}
+
+/// `- [ ] text`, `* [x] text`, `1. [ ] text` -> (done, text).
+fn parse_checkbox(line: &str) -> Option<(bool, &str)> {
+    let t = line.trim_start();
+    let rest = if let Some(r) = t.strip_prefix(['-', '*', '+']) {
+        r
+    } else {
+        let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        t[digits..].strip_prefix(['.', ')'])?
+    };
+    let rest = rest.strip_prefix(' ')?.trim_start();
+    let done = match rest.get(..3)? {
+        "[ ]" => false,
+        "[x]" | "[X]" => true,
+        _ => return None,
+    };
+    let after = &rest[3..];
+    if !(after.is_empty() || after.starts_with(' ')) {
+        return None;
+    }
+    Some((done, after.trim()))
+}
+
+/// `## Heading` -> (2, "Heading").
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.len() - line.trim_start_matches('#').len();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let rest = &line[level..];
+    if !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    Some((level, rest.trim()))
+}
+
+fn checkboxes(body: &str) -> Vec<Checkbox> {
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    // The level of the Acceptance criteria heading while inside its section.
+    let mut criteria: Option<usize> = None;
+    for (i, line) in body.lines().enumerate() {
+        let t = line.trim_start();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = Some(&t[..3]);
+            continue;
+        }
+        if let Some((level, text)) = heading(line) {
+            if text.to_ascii_lowercase().starts_with("acceptance criteria") {
+                criteria = Some(level);
+            } else if criteria.is_some_and(|l| level <= l) {
+                criteria = None;
+            }
+            continue;
+        }
+        if let Some((done, text)) = parse_checkbox(line) {
+            out.push(Checkbox { line: i, done, text: text.to_string(), criterion: criteria.is_some() });
+        }
+    }
+    out
+}
+
+/// The task's acceptance criteria: the checkboxes under its Acceptance
+/// criteria heading, or every checkbox when it has no such section.
+fn criteria_of(body: &str) -> Vec<Criterion> {
+    let all = checkboxes(body);
+    let scoped = all.iter().any(|c| c.criterion);
+    all.iter()
+        .enumerate()
+        .filter(|(_, c)| !scoped || c.criterion)
+        .map(|(at, c)| Criterion { text: c.text.clone(), done: c.done, at })
+        .collect()
+}
+
+/// Tick or untick the `at`th checkbox of the body.
+fn set_checkbox(body: &str, at: usize, done: bool) -> Result<String, String> {
+    let target = checkboxes(body)
+        .into_iter()
+        .nth(at)
+        .ok_or_else(|| format!("The task has no checkbox {at}."))?
+        .line;
+    let mut out = String::with_capacity(body.len());
+    for (i, line) in body.split_inclusive('\n').enumerate() {
+        if i == target {
+            let open = line.find('[').expect("a checkbox line has a bracket");
+            out.push_str(&line[..open + 1]);
+            out.push(if done { 'x' } else { ' ' });
+            out.push_str(&line[open + 2..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    Ok(out)
+}
+
+/// Append `- line` at the end of the `## Notes` section, adding it if missing.
+fn append_note(body: &str, note: &str) -> String {
+    let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+    let start = lines.iter().position(|l| {
+        heading(l).is_some_and(|(level, text)| level == 2 && text.eq_ignore_ascii_case("notes"))
+    });
+    let entry = format!("- {note}");
+    match start {
+        Some(s) => {
+            let end = lines[s + 1..]
+                .iter()
+                .position(|l| heading(l).is_some_and(|(level, _)| level <= 2))
+                .map_or(lines.len(), |p| s + 1 + p);
+            let last = (s..end).rev().find(|&i| !lines[i].trim().is_empty()).unwrap_or(s);
+            lines.insert(last + 1, entry);
+        }
+        None => {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("## Notes".to_string());
+            lines.push(entry);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+// ----------------------------------------------------------------- tasks ---
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Criterion {
+    text: String,
+    done: bool,
+    /// Its place among all the body's checkboxes: what `check` takes.
+    at: usize,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    id: String,
+    title: String,
+    status: String,
+    priority: String,
+    labels: Vec<String>,
+    created: Option<String>,
+    updated: Option<String>,
+    source: String,
+    verify: Option<String>,
+    /// The task an agent was working on when it filed this one.
+    parent: Option<String>,
+    /// The ticket, for a task linked to a tracker.
+    url: Option<String>,
+    external_ref: Option<String>,
+    /// Absolute path of the task file.
+    file: String,
+    body: String,
+    criteria: Vec<Criterion>,
+    runs: Vec<Run>,
+}
+
+impl Task {
+    fn from_doc(doc: &Doc, file: &Path) -> Task {
+        let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let title = doc
+            .get("title")
+            .or_else(|| doc.body.lines().find_map(|l| heading(l).map(|(_, t)| t.to_string())))
+            .unwrap_or_else(|| stem.clone());
+        let status = doc
+            .get("status")
+            .filter(|s| STATUSES.contains(&s.as_str()))
+            .unwrap_or_else(|| "todo".into());
+        let priority = doc
+            .get("priority")
+            .filter(|s| PRIORITIES.contains(&s.as_str()))
+            .unwrap_or_else(|| "normal".into());
+        Task {
+            // A file written by hand without one goes by its name.
+            id: doc.get("id").unwrap_or(stem),
+            title,
+            status,
+            priority,
+            labels: doc.list("labels"),
+            created: doc.get("created"),
+            updated: doc.get("updated"),
+            source: doc.get("source").unwrap_or_else(|| "local".into()),
+            verify: doc.get("verify"),
+            parent: doc.get("parent"),
+            url: doc.nested("external", "url"),
+            external_ref: doc.nested("external", "ref"),
+            file: path_string(file),
+            criteria: criteria_of(&doc.body),
+            body: doc.body.clone(),
+            runs: Vec::new(),
+        }
+    }
+}
+
+fn tasks_dir(root: &Path) -> PathBuf {
+    root.join(TASKS_DIR)
+}
+
+/// Every task file in the project, parsed.
+fn read_all(root: &Path) -> Vec<(PathBuf, Doc)> {
+    let Ok(entries) = std::fs::read_dir(tasks_dir(root)) else { return Vec::new() };
+    let mut out: Vec<(PathBuf, Doc)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "md") && p.is_file())
+        .filter_map(|p| {
+            let text = std::fs::read_to_string(&p).ok()?;
+            Some((p, Doc::parse(&text)))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Task `id`'s file.
+fn find(root: &Path, id: &str) -> Result<PathBuf, String> {
+    read_all(root)
+        .into_iter()
+        .find(|(p, d)| Task::from_doc(d, p).id == id)
+        .map(|(p, _)| p)
+        .ok_or_else(|| format!("No task {id} in this project."))
+}
+
+fn load(root: &Path, id: &str) -> Result<Task, String> {
+    let file = find(root, id)?;
+    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    let mut task = Task::from_doc(&Doc::parse(&text), &file);
+    task.runs = runs_of(root, id);
+    Ok(task)
+}
+
+/// One write path for every change to a task file. The file is read, changed
+/// and written back only if nothing else wrote it in between -- an agent
+/// editing it with its own tools, a `git pull` -- else the change is applied
+/// again to what is there now.
+static WRITE_GATE: Mutex<()> = Mutex::new(());
+
+fn modify(file: &Path, change: impl Fn(&mut Doc) -> Result<(), String>) -> Result<Doc, String> {
+    let _gate = WRITE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..5 {
+        let before = std::fs::metadata(file).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let mut doc = Doc::parse(&text);
+        change(&mut doc)?;
+        let out = doc.render();
+        if out == text {
+            return Ok(doc);
+        }
+        let now = std::fs::metadata(file).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        if now != before {
+            continue;
+        }
+        crate::accounts::rewrite_preserving_mode(file, out.as_bytes())?;
+        return Ok(doc);
+    }
+    Err("The task file kept changing while Aditor tried to update it.".into())
+}
+
+/// Set a task's status, and its `updated` stamp with it.
+fn write_status(root: &Path, id: &str, status: &str) -> Result<(), String> {
+    let file = find(root, id)?;
+    modify(&file, |doc| {
+        if doc.get("status").as_deref() != Some(status) {
+            doc.set("status", status);
+            doc.set("updated", &now_iso());
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// A lowercase, dash-separated name for a file or a branch.
+fn slug(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let out = out.trim_end_matches('-').to_string();
+    if out.is_empty() {
+        "task".into()
+    } else {
+        out
+    }
+}
+
+fn random_base36(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    let _ = getrandom::fill(&mut buf);
+    buf.iter()
+        .map(|b| char::from_digit(u32::from(*b) % 36, 36).unwrap_or('0'))
+        .collect()
+}
+
+/// A Claude Code session id for a run, so the run is linked to its session
+/// before the agent prints anything.
+fn new_session_id() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// Now, as `2026-12-02T10:14:00Z`.
+fn now_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    iso(secs)
+}
+
+fn iso(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Draft {
+    title: String,
+    body: Option<String>,
+    labels: Option<Vec<String>>,
+    source: Option<String>,
+    parent: Option<String>,
+    priority: Option<String>,
+}
+
+/// The body a new task starts with: the sections the handoff prompt and the
+/// task tab expect, with `detail` as its goal.
+fn starter_body(detail: &str) -> String {
+    let detail = detail.trim();
+    format!(
+        "## Goal\n{}\n\n## Acceptance criteria\n- [ ] \n\n## Relevant files\n\n## Notes\n",
+        if detail.is_empty() { "" } else { detail }
+    )
+}
+
+fn create_in(root: &Path, draft: Draft) -> Result<Task, String> {
+    let title = draft.title.trim();
+    if title.is_empty() {
+        return Err("A task needs a title.".into());
+    }
+    let dir = tasks_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let base = slug(title);
+    let file = (1..1000)
+        .map(|n| if n == 1 { dir.join(format!("{base}.md")) } else { dir.join(format!("{base}-{n}.md")) })
+        .find(|p| !p.exists())
+        .ok_or("Too many tasks share that name.")?;
+    let now = now_iso();
+    let mut doc = Doc { front: Vec::new(), body: String::new() };
+    doc.set("id", &format!("t_{}", random_base36(6)));
+    doc.set("title", &yaml_str(title));
+    doc.set("status", "todo");
+    let priority = draft
+        .priority
+        .filter(|p| PRIORITIES.contains(&p.as_str()))
+        .unwrap_or_else(|| "normal".into());
+    doc.set("priority", &priority);
+    doc.set("labels", &yaml_list(&draft.labels.unwrap_or_default()));
+    doc.set("created", &now);
+    doc.set("updated", &now);
+    doc.set("source", &yaml_str(draft.source.as_deref().unwrap_or("local")));
+    if let Some(parent) = draft.parent.filter(|p| !p.is_empty()) {
+        doc.set("parent", &yaml_str(&parent));
+    }
+    doc.body = match draft.body {
+        Some(b) if b.trim_start().starts_with('#') => {
+            let mut b = b.trim_end().to_string();
+            b.push('\n');
+            b
+        }
+        Some(b) => starter_body(&b),
+        None => starter_body(""),
+    };
+    let text = doc.render();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(Task::from_doc(&doc, &file))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Check {
+    at: usize,
+    done: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    title: Option<String>,
+    status: Option<String>,
+    priority: Option<String>,
+    labels: Option<Vec<String>>,
+    verify: Option<String>,
+    check: Option<Check>,
+}
+
+fn update_in(root: &Path, id: &str, patch: &Patch) -> Result<Task, String> {
+    if let Some(s) = &patch.status {
+        if !STATUSES.contains(&s.as_str()) {
+            return Err(format!("{s} is not a task status."));
+        }
+    }
+    if let Some(p) = &patch.priority {
+        if !PRIORITIES.contains(&p.as_str()) {
+            return Err(format!("{p} is not a priority."));
+        }
+    }
+    let file = find(root, id)?;
+    modify(&file, |doc| {
+        if let Some(t) = patch.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            doc.set("title", &yaml_str(t));
+        }
+        if let Some(s) = &patch.status {
+            doc.set("status", s);
+        }
+        if let Some(p) = &patch.priority {
+            doc.set("priority", p);
+        }
+        if let Some(l) = &patch.labels {
+            doc.set("labels", &yaml_list(l));
+        }
+        if let Some(v) = &patch.verify {
+            doc.set("verify", &yaml_str(v.trim()));
+        }
+        if let Some(c) = &patch.check {
+            doc.body = set_checkbox(&doc.body, c.at, c.done)?;
+        }
+        doc.set("updated", &now_iso());
+        Ok(())
+    })?;
+    load(root, id)
+}
+
+// ------------------------------------------------------------------ runs ---
+
+/// One attempt at a task, as this machine remembers it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Run {
+    session: String,
+    agent: String,
+    branch: String,
+    base: String,
+    /// Where the branch started, so "no work yet" and "merged" can be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_commit: Option<String>,
+    worktree: String,
+    started: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<String>,
+    /// running | needs_you | review | merged | abandoned
+    outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cost_usd: Option<f64>,
+}
+
+type RunStore = BTreeMap<String, Vec<Run>>;
+
+/// `~/.aditor/projects/<hash>/runs.json`, the hash being of the project root.
+fn store_path(root: &Path) -> Result<PathBuf, String> {
+    let digest = Sha256::digest(path_string(root).as_bytes());
+    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    Ok(home_dir()
+        .ok_or("no home directory")?
+        .join(".aditor")
+        .join("projects")
+        .join(hash)
+        .join("runs.json"))
+}
+
+static RUNS_GATE: Mutex<()> = Mutex::new(());
+
+fn read_store(path: &Path) -> RunStore {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Read, change and write the project's run store, under one lock.
+fn with_runs<T>(root: &Path, f: impl FnOnce(&mut RunStore) -> T) -> Result<T, String> {
+    let _gate = RUNS_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let path = store_path(root)?;
+    let mut store = read_store(&path);
+    let before = serde_json::to_string(&store).unwrap_or_default();
+    let out = f(&mut store);
+    let after = serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?;
+    if serde_json::to_string(&store).unwrap_or_default() != before {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        std::fs::write(&path, after).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(out)
+}
+
+fn runs_of(root: &Path, id: &str) -> Vec<Run> {
+    store_path(root)
+        .map(|p| read_store(&p).remove(id).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+/// Change the run of `session`, wherever it is filed.
+fn update_run(root: &Path, id: &str, session: &str, f: impl FnOnce(&mut Run)) -> Result<Option<Run>, String> {
+    with_runs(root, |store| {
+        let run = store.get_mut(id)?.iter_mut().find(|r| r.session == session)?;
+        f(run);
+        Some(run.clone())
+    })
+}
+
+/// The run a review, a merge or a discard acts on: the latest.
+fn latest_run(root: &Path, id: &str) -> Result<Run, String> {
+    runs_of(root, id).pop().ok_or_else(|| "This task has not been started.".to_string())
+}
+
+/// Commits on `branch` since `base_commit`, and whether the worktree holds
+/// changes not committed yet: whether a run left anything to look at.
+fn work_exists(worktree: &Path, base_commit: Option<&str>) -> bool {
+    let Ok(repo) = Repository::open(worktree) else { return false };
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).include_ignored(false);
+    if repo.statuses(Some(&mut opts)).is_ok_and(|s| !s.is_empty()) {
+        return true;
+    }
+    let Some(head) = repo.head().ok().and_then(|h| h.target()) else { return false };
+    match base_commit.and_then(|b| Oid::from_str(b).ok()) {
+        Some(base) => head != base && repo.graph_ahead_behind(head, base).is_ok_and(|(a, _)| a > 0),
+        None => false,
+    }
+}
+
+/// Whether `run`'s branch has been merged into its base since it started.
+fn merged(repo: &Repository, run: &Run) -> bool {
+    let Some(start) = run.base_commit.as_deref().and_then(|b| Oid::from_str(b).ok()) else {
+        return false;
+    };
+    let tip = |name: &str| repo.find_branch(name, BranchType::Local).ok()?.get().target();
+    let (Some(branch), Some(base)) = (tip(&run.branch), tip(&run.base)) else { return false };
+    branch != start && (branch == base || repo.graph_descendant_of(base, branch).unwrap_or(false))
+}
+
+// ----------------------------------------------------------------- state ---
+
+/// A PTY running a task's session.
+#[derive(Clone, Debug)]
+struct Link {
+    root: PathBuf,
+    task: String,
+    session: String,
+    worktree: PathBuf,
+    /// The agent has been busy at least once, so an idle report is the end of
+    /// a turn rather than the prompt it starts at.
+    busy_seen: bool,
+}
+
+#[derive(Default)]
+pub struct TaskState {
+    /// PTY id -> the task its session works on.
+    links: Mutex<HashMap<String, Link>>,
+    /// Sessions `task_start` recorded that have not spawned yet.
+    starting: Mutex<HashMap<String, Instant>>,
+}
+
+impl TaskState {
+    fn link_of(&self, pty: &str) -> Option<Link> {
+        self.links.lock().unwrap().get(pty).cloned()
+    }
+
+    fn pty_for(&self, root: &Path, task: &str) -> Option<(String, Link)> {
+        self.links
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, l)| l.root == root && l.task == task)
+            .map(|(p, l)| (p.clone(), l.clone()))
+    }
+
+    fn session_live(&self, session: &str) -> bool {
+        self.links.lock().unwrap().values().any(|l| l.session == session)
+            || self
+                .starting
+                .lock()
+                .unwrap()
+                .get(session)
+                .is_some_and(|at| at.elapsed() < START_GRACE)
+    }
+}
+
+fn emit_changed(app: &AppHandle, root: &Path) {
+    let _ = app.emit(CHANGED, json!({ "root": path_string(root) }));
+}
+
+/// Move the run of `session` to `outcome`, and its task to `status`, but only
+/// when the run is in one of `from` (any state when `from` is empty).
+fn transition(app: &AppHandle, link: &Link, from: &[&str], outcome: &str, status: &str) {
+    let moved = update_run(&link.root, &link.task, &link.session, |r| {
+        if from.is_empty() || from.contains(&r.outcome.as_str()) {
+            r.outcome = outcome.to_string();
+            if outcome == "running" || outcome == "needs_you" || outcome == "review" {
+                r.ended = None;
+            }
+        }
+    });
+    let Ok(Some(run)) = moved else { return };
+    if run.outcome != outcome {
+        return;
+    }
+    let _ = write_status(&link.root, &link.task, status);
+    emit_changed(app, &link.root);
+}
+
+/// The project a PTY's tools act on: the main checkout of a worktree session,
+/// else the folder it runs in.
+pub(crate) fn project_of(cwd: &Path) -> PathBuf {
+    worktree::main_of(cwd).unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// `root` as a project whose tasks may be read: an open workspace, or the main
+/// checkout of one -- a worktree tab shows its project's backlog.
+fn task_root(ws: &Workspace, root: &str) -> Result<PathBuf, String> {
+    if let Ok(r) = workspace_root(ws, root) {
+        return Ok(r);
+    }
+    let want = PathBuf::from(root);
+    ws.roots()
+        .iter()
+        .find_map(|open| worktree::main_of(open).filter(|m| *m == want))
+        .ok_or_else(|| format!("{root} is not an open project"))
+}
+
+/// What `pty_spawn` is told about a session it starts for a task.
+#[derive(Deserialize, Clone)]
+pub struct TaskRef {
+    root: String,
+    id: String,
+}
+
+/// Link PTY `pty`, just spawned in `cwd` for `task` with Claude Code session
+/// `session`. `work` says the session was started to work -- a new run, or
+/// sent back with feedback -- rather than reopened to look at.
+pub(crate) fn link(app: &AppHandle, ws: &Workspace, pty: &str, task: &TaskRef, session: &str, cwd: &Path, work: bool) -> Result<(), String> {
+    let root = task_root(ws, &task.root)?;
+    let link = Link {
+        root,
+        task: task.id.clone(),
+        session: session.to_string(),
+        worktree: cwd.to_path_buf(),
+        busy_seen: false,
+    };
+    let state = app.state::<TaskState>();
+    state.links.lock().unwrap().insert(pty.to_string(), link.clone());
+    state.starting.lock().unwrap().remove(session);
+    // File work off the UI thread, where `pty_spawn` runs.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let from: &[&str] = if work { &[] } else { &["running", "needs_you", "abandoned"] };
+        transition(&app, &link, from, "running", "in_progress");
+    });
+    Ok(())
+}
+
+/// What the agent in `pty` reports about itself, through `status.rs`.
+pub(crate) fn on_status(app: &AppHandle, pty: &str, status: &str) {
+    let state = app.state::<TaskState>();
+    let link = {
+        let mut links = state.links.lock().unwrap();
+        let Some(l) = links.get_mut(pty) else { return };
+        if status == "busy" {
+            l.busy_seen = true;
+        }
+        l.clone()
+    };
+    match status {
+        "busy" => transition(app, &link, &["needs_you"], "running", "in_progress"),
+        "waiting" => transition(app, &link, &["running"], "needs_you", "needs_you"),
+        // Back at its prompt after working, without asking for a review: it
+        // is done or has a question, either way the user's turn.
+        "idle" if link.busy_seen => transition(app, &link, &["running"], "needs_you", "needs_you"),
+        _ => {}
+    }
+}
+
+/// The agent in `pty` put a question on screen (`waiting`), or it was answered.
+pub(crate) fn on_question(app: &AppHandle, pty: &str, waiting: bool) {
+    let Some(link) = app.state::<TaskState>().link_of(pty) else { return };
+    if waiting {
+        transition(app, &link, &["running"], "needs_you", "needs_you");
+    } else {
+        transition(app, &link, &["needs_you"], "running", "in_progress");
+    }
+}
+
+/// The agent in `pty` asked for a review, or the user answered it.
+pub(crate) fn on_review(app: &AppHandle, pty: &str, decision: Option<&str>) {
+    let Some(link) = app.state::<TaskState>().link_of(pty) else { return };
+    match decision {
+        None => transition(app, &link, &["running", "needs_you"], "review", "review"),
+        Some("changes_requested") => transition(app, &link, &["review"], "running", "in_progress"),
+        _ => {}
+    }
+}
+
+/// The session in `pty` has exited: work left behind is for review, none at
+/// all sends the task back to the backlog.
+pub(crate) fn on_exit(app: &AppHandle, pty: &str) {
+    let state = app.state::<TaskState>();
+    let Some(link) = state.links.lock().unwrap().remove(pty) else { return };
+    // A restart spawns the session again before the old PTY's exit lands:
+    // the run goes on in the new one.
+    if state.session_live(&link.session) {
+        return;
+    }
+    let cost = crate::agents::session_cost(&app.state::<crate::agents::AgentState>(), &link.worktree, &link.session);
+    settle(app, &link.root, &link.task, &link.session, cost);
+}
+
+/// A run whose session is gone: record its end, and decide what it left.
+fn settle(app: &AppHandle, root: &Path, task: &str, session: &str, cost: Option<f64>) {
+    let mut status = None;
+    let _ = update_run(root, task, session, |r| {
+        if r.ended.is_none() {
+            r.ended = Some(now_iso());
+        }
+        if cost.is_some() {
+            r.cost_usd = cost;
+        }
+        if r.outcome == "running" || r.outcome == "needs_you" {
+            if work_exists(Path::new(&r.worktree), r.base_commit.as_deref()) {
+                r.outcome = "review".into();
+                status = Some("review");
+            } else {
+                r.outcome = "abandoned".into();
+                status = Some("todo");
+            }
+        }
+    });
+    if let Some(s) = status {
+        let _ = write_status(root, task, s);
+    }
+    emit_changed(app, root);
+}
+
+/// Runs whose session is no longer anywhere -- the app quit or crashed with
+/// them running -- settled now, and reviewed runs merged since, marked so.
+fn reconcile(app: &AppHandle, root: &Path) {
+    let state = app.state::<TaskState>();
+    let store = store_path(root).map(|p| read_store(&p)).unwrap_or_default();
+    let repo = Repository::open(root).ok();
+    for (task, runs) in &store {
+        for run in runs {
+            let live = state.session_live(&run.session);
+            if !live && (run.outcome == "running" || run.outcome == "needs_you") {
+                settle(app, root, task, &run.session, None);
+            } else if run.outcome == "review" && !live && repo.as_ref().is_some_and(|r| merged(r, run)) {
+                let _ = update_run(root, task, &run.session, |r| {
+                    r.outcome = "merged".into();
+                    r.ended.get_or_insert_with(now_iso);
+                });
+                let _ = write_status(root, task, "done");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------- agent requests ---
+
+/// The task the agent in `pty` works on, if it is a task run.
+pub(crate) fn linked(app: &AppHandle, pty: &str) -> Option<(PathBuf, String)> {
+    app.state::<TaskState>().link_of(pty).map(|l| (l.root, l.task))
+}
+
+/// Task `id` as its file reads, for `get_task`.
+pub(crate) fn task_text(root: &Path, id: &str) -> Result<String, String> {
+    let file = find(root, id)?;
+    std::fs::read_to_string(&file).map_err(|e| e.to_string())
+}
+
+/// `update_task`: tick criteria by their index among the criteria, and set
+/// `needs_you` or `review`. Never `done`: only the user can say that.
+pub(crate) fn agent_update(app: &AppHandle, pty: &str, root: &Path, id: &str, args: &Value) -> Result<String, String> {
+    let task = load(root, id)?;
+    let mut ticked = 0;
+    if let Some(list) = args["criteria"].as_array() {
+        for c in list {
+            let index = c["index"].as_u64().ok_or("Each criterion needs an `index`.")? as usize;
+            let done = c["done"].as_bool().unwrap_or(true);
+            let crit = task.criteria.get(index).ok_or_else(|| {
+                format!("The task has {} acceptance criteria; index {index} is not one.", task.criteria.len())
+            })?;
+            update_in(root, id, &Patch { check: Some(Check { at: crit.at, done }), ..Patch::default() })?;
+            ticked += 1;
+        }
+    }
+    let mut said = Vec::new();
+    if ticked > 0 {
+        said.push(format!("updated {ticked} criteria"));
+    }
+    if let Some(status) = args["status"].as_str() {
+        match status {
+            "needs_you" | "review" | "in_progress" => {}
+            "done" => return Err("Only the user can mark a task done. Call request_review instead.".into()),
+            other => return Err(format!("{other} is not a status you can set; use needs_you or review.")),
+        }
+        match app.state::<TaskState>().link_of(pty).filter(|l| l.root == root && l.task == id) {
+            Some(link) => {
+                let outcome = if status == "in_progress" { "running" } else { status };
+                transition(app, &link, &[], outcome, status);
+            }
+            None => {
+                write_status(root, id, status)?;
+            }
+        }
+        said.push(format!("status is now {status}"));
+    }
+    emit_changed(app, root);
+    if said.is_empty() {
+        return Ok("Nothing to change.".into());
+    }
+    let task = load(root, id)?;
+    let done = task.criteria.iter().filter(|c| c.done).count();
+    Ok(format!("Task {id}: {} ({done}/{} criteria done).", said.join(", "), task.criteria.len()))
+}
+
+pub(crate) fn agent_note(app: &AppHandle, root: &Path, id: &str, text: &str) -> Result<String, String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return Err("`text` is empty.".into());
+    }
+    let file = find(root, id)?;
+    let stamp = now_iso();
+    modify(&file, |doc| {
+        doc.body = append_note(&doc.body, &format!("{} {line}", stamp[..16].replace('T', " ")));
+        doc.set("updated", &stamp);
+        Ok(())
+    })?;
+    emit_changed(app, root);
+    Ok(format!("Note added to task {id}."))
+}
+
+pub(crate) fn agent_create(app: &AppHandle, root: &Path, args: &Value, parent: Option<String>) -> Result<Task, String> {
+    let title = args["title"].as_str().ok_or("`title` is required.")?;
+    let labels = args["labels"]
+        .as_array()
+        .map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    let task = create_in(
+        root,
+        Draft {
+            title: title.to_string(),
+            body: args["body"].as_str().map(str::to_string),
+            labels,
+            source: Some("agent".into()),
+            parent,
+            priority: None,
+        },
+    )?;
+    emit_changed(app, root);
+    Ok(task)
+}
+
+pub(crate) fn agent_list(root: &Path, status: Option<&str>) -> String {
+    let tasks: Vec<Task> = read_all(root)
+        .iter()
+        .map(|(p, d)| Task::from_doc(d, p))
+        .filter(|t| status.is_none_or(|s| t.status == s))
+        .collect();
+    if tasks.is_empty() {
+        return match status {
+            Some(s) => format!("No task is {s}."),
+            None => "The backlog is empty.".into(),
+        };
+    }
+    let mut out = String::new();
+    for t in tasks {
+        let labels = if t.labels.is_empty() { String::new() } else { format!(" [{}]", t.labels.join(", ")) };
+        out.push_str(&format!("- {} ({}): {}{labels}\n", t.id, t.status, t.title));
+    }
+    out
+}
+
+// -------------------------------------------------------------- commands ---
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listing {
+    tasks: Vec<Task>,
+    /// Sessions of this project's tasks running now, by task id.
+    live: HashMap<String, String>,
+}
+
+fn list(app: &AppHandle, root: &Path) -> Listing {
+    reconcile(app, root);
+    let store = store_path(root).map(|p| read_store(&p)).unwrap_or_default();
+    let tasks = read_all(root)
+        .iter()
+        .map(|(p, d)| {
+            let mut t = Task::from_doc(d, p);
+            t.runs = store.get(&t.id).cloned().unwrap_or_default();
+            t
+        })
+        .collect();
+    let live = app
+        .state::<TaskState>()
+        .links
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|l| l.root == root)
+        .map(|l| (l.task.clone(), l.session.clone()))
+        .collect();
+    Listing { tasks, live }
+}
+
+#[tauri::command]
+pub async fn tasks_list(app: AppHandle, ws: State<'_, Workspace>, root: String) -> Result<Listing, String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || Ok(list(&app, &root))).await
+}
+
+#[tauri::command]
+pub async fn task_create(app: AppHandle, ws: State<'_, Workspace>, root: String, draft: Draft) -> Result<Task, String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || {
+        let task = create_in(&root, draft)?;
+        emit_changed(&app, &root);
+        Ok(task)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn task_update(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    patch: Patch,
+) -> Result<Task, String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || {
+        let task = update_in(&root, &id, &patch)?;
+        emit_changed(&app, &root);
+        Ok(task)
+    })
+    .await
+}
+
+/// To the Trash, as the file tree deletes. Its runs stay in the store, so a
+/// file restored from git or the Trash has them back.
+#[tauri::command]
+pub async fn task_delete(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String) -> Result<(), String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || {
+        let file = find(&root, &id)?;
+        crate::fs::trash_context()
+            .delete(&file)
+            .map_err(|e| format!("The task could not be moved to the Trash: {e}"))?;
+        emit_changed(&app, &root);
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Started {
+    worktree: WorktreeInfo,
+    session_id: String,
+    task: Task,
+}
+
+/// What `task_start` answers when the task's branch is left from an earlier
+/// run; the frontend asks whether to reuse it or start fresh.
+const BRANCH_EXISTS: &str = "BRANCH_EXISTS:";
+
+fn branch_exists(repo: &Repository, name: &str) -> bool {
+    repo.find_branch(name, BranchType::Local).is_ok()
+}
+
+fn start(app: &AppHandle, root: &Path, id: &str, mode: &str) -> Result<Started, String> {
+    let task = load(root, id)?;
+    let repo = Repository::open(root).map_err(|_| "This project is not a git repository.".to_string())?;
+    let head = repo.head().map_err(|_| "The repository needs a commit before a task can start.".to_string())?;
+    if !head.is_branch() {
+        return Err("Check out a branch first: a task's work is merged back into it.".into());
+    }
+    let base = head.shorthand().map_err(|e| e.to_string())?.to_string();
+    let base_commit = head.target().map(|o| o.to_string());
+    let stem = Path::new(&task.file)
+        .file_stem()
+        .map(|s| slug(&s.to_string_lossy()))
+        .unwrap_or_else(|| slug(&task.title));
+    let name = format!("task/{stem}");
+    let dir = worktree::worktrees_dir()?;
+
+    let (info, base_commit) = if branch_exists(&repo, &name) {
+        match mode {
+            "reuse" => {
+                // The worktree an earlier run left, if it is still there.
+                let earlier = task.runs.iter().rev().find(|r| r.branch == name);
+                let open = earlier
+                    .and_then(|r| worktree::info(Path::new(&r.worktree), &dir))
+                    .filter(|w| w.branch.as_deref() == Some(name.as_str()));
+                let info = match open {
+                    Some(w) => w,
+                    None => worktree::create_at(root, &name, &dir, false)?,
+                };
+                let start = earlier.and_then(|r| r.base_commit.clone()).or(base_commit);
+                (info, start)
+            }
+            "fresh" => {
+                let fresh = (2..100)
+                    .map(|n| format!("{name}-{n}"))
+                    .find(|b| !branch_exists(&repo, b) && worktree::info(&dir.join(b.replace('/', "-")), &dir).is_none())
+                    .ok_or("Too many runs of this task are left; discard some first.")?;
+                (worktree::create_at(root, &fresh, &dir, true)?, base_commit)
+            }
+            _ => return Err(format!("{BRANCH_EXISTS}{name}")),
+        }
+    } else {
+        (worktree::create_at(root, &name, &dir, true)?, base_commit)
+    };
+
+    let session = new_session_id();
+    app.state::<TaskState>().starting.lock().unwrap().insert(session.clone(), Instant::now());
+    let run = Run {
+        session: session.clone(),
+        agent: "claude".into(),
+        branch: info.branch.clone().unwrap_or(name),
+        base,
+        base_commit,
+        worktree: info.path.clone(),
+        started: now_iso(),
+        ended: None,
+        outcome: "running".into(),
+        cost_usd: None,
+    };
+    with_runs(root, |store| store.entry(id.to_string()).or_default().push(run))?;
+    write_status(root, id, "in_progress")?;
+    emit_changed(app, root);
+    Ok(Started { worktree: info, session_id: session, task: load(root, id)? })
+}
+
+/// Make a worktree and branch for task `id` and record a run with a fresh
+/// session id; the frontend spawns the session in it. `mode` is "auto", or
+/// "reuse" / "fresh" once the user has said what to do with a branch left from
+/// an earlier run.
+#[tauri::command]
+pub async fn task_start(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    mode: String,
+) -> Result<Started, String> {
+    let root = task_root(&ws, &root)?;
+    crate::git::off_thread(move || start(&app, &root, &id, &mode)).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFile {
+    path: String,
+    status: &'static str,
+    added: usize,
+    removed: usize,
+    diff: FileDiff,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    run: Run,
+    files: Vec<ReviewFile>,
+    /// Commits on the branch since it left its base.
+    commits: usize,
+    /// Files changed but not committed yet; merging commits them first.
+    uncommitted: bool,
+    /// More files changed than are listed.
+    truncated: bool,
+    /// The run's session is open in Aditor now.
+    live: bool,
+}
+
+fn review(app: &AppHandle, root: &Path, id: &str) -> Result<Review, String> {
+    let run = latest_run(root, id)?;
+    let wt = Path::new(&run.worktree);
+    if !wt.is_dir() {
+        return Err(format!("The run's worktree is gone: {}", run.worktree));
+    }
+    let repo = Repository::open(wt).map_err(|e| e.to_string())?;
+    let head = repo.head().ok().and_then(|h| h.target());
+    let base_tip = repo
+        .find_branch(&run.base, BranchType::Local)
+        .ok()
+        .and_then(|b| b.get().target())
+        .or_else(|| run.base_commit.as_deref().and_then(|b| Oid::from_str(b).ok()));
+    let fork = match (head, base_tip) {
+        (Some(h), Some(b)) => repo.merge_base(h, b).ok(),
+        _ => None,
+    }
+    .or_else(|| run.base_commit.as_deref().and_then(|b| Oid::from_str(b).ok()));
+    let base_tree = fork
+        .and_then(|o| repo.find_commit(o).ok())
+        .and_then(|c| c.tree().ok());
+    let commits = match (head, fork) {
+        (Some(h), Some(f)) => repo.graph_ahead_behind(h, f).map(|(a, _)| a).unwrap_or(0),
+        _ => 0,
+    };
+
+    let mut opts = git2::DiffOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true).show_untracked_content(true);
+    let diff = repo
+        .diff_tree_to_workdir_with_index(base_tree.as_ref(), Some(&mut opts))
+        .map_err(|e| e.to_string())?;
+    let mut sopts = StatusOptions::new();
+    sopts.include_untracked(true).include_ignored(false);
+    let uncommitted = repo.statuses(Some(&mut sopts)).is_ok_and(|s| !s.is_empty());
+
+    let mut files = Vec::new();
+    let total = diff.deltas().len();
+    for (i, delta) in diff.deltas().enumerate().take(MAX_REVIEW_FILES) {
+        let status = match delta.status() {
+            git2::Delta::Added | git2::Delta::Untracked => "added",
+            git2::Delta::Deleted => "deleted",
+            git2::Delta::Renamed => "renamed",
+            _ => "modified",
+        };
+        let Some(rel) = delta.new_file().path().or_else(|| delta.old_file().path()) else { continue };
+        let old_rel = delta.old_file().path().unwrap_or(rel);
+        let old = match &base_tree {
+            Some(t) => crate::git::blob_at(&repo, t, old_rel)?.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let new = std::fs::read(wt.join(rel)).unwrap_or_default();
+        let (added, removed) = git2::Patch::from_diff(&diff, i)
+            .ok()
+            .flatten()
+            .and_then(|p| p.line_stats().ok())
+            .map(|(_, a, r)| (a, r))
+            .unwrap_or((0, 0));
+        files.push(ReviewFile {
+            path: rel.to_string_lossy().replace('\\', "/"),
+            status,
+            added,
+            removed,
+            diff: text_diff(old, new),
+        });
+    }
+    let live = app.state::<TaskState>().session_live(&run.session);
+    Ok(Review { run, files, commits, uncommitted, truncated: total > MAX_REVIEW_FILES, live })
+}
+
+/// The latest run's work against the branch it started from, for the review tab.
+#[tauri::command]
+pub async fn task_review(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String) -> Result<Review, String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || review(&app, &root, &id)).await
+}
+
+fn merge(app: &AppHandle, root: &Path, id: &str) -> Result<String, String> {
+    let task = load(root, id)?;
+    let run = latest_run(root, id)?;
+    let repo = Repository::open(root).map_err(|e| e.to_string())?;
+    let current = repo
+        .head()
+        .ok()
+        .filter(|h| h.is_branch())
+        .and_then(|h| h.shorthand().ok().map(str::to_string));
+    if current.as_deref() != Some(run.base.as_str()) {
+        return Err(format!(
+            "The project is on {}, not {}: check out {} to merge the task into it.",
+            current.as_deref().unwrap_or("a detached HEAD"),
+            run.base,
+            run.base
+        ));
+    }
+    let wt = Path::new(&run.worktree);
+    if wt.is_dir() {
+        // Whatever the agent left uncommitted is part of the work.
+        let dirty = !run_git(wt, &["status", "--porcelain"], None)?.trim().is_empty();
+        if dirty {
+            run_git(wt, &["add", "-A"], None)?;
+            run_git(wt, &["commit", "-q", "-m", &task.title], None)?;
+        }
+    }
+    let ahead = run_git(root, &["rev-list", "--count", &format!("{}..{}", run.base, run.branch)], None)?;
+    if ahead.trim() == "0" {
+        return Err("The branch has nothing to merge. Discard the run instead.".into());
+    }
+    run_git(root, &["merge", "--no-edit", &run.branch], None)?;
+    update_run(root, id, &run.session, |r| {
+        r.outcome = "merged".into();
+        r.ended.get_or_insert_with(now_iso);
+    })?;
+    write_status(root, id, "done")?;
+    emit_changed(app, root);
+    Ok(format!("Merged {} into {}.", run.branch, run.base))
+}
+
+/// Approve & merge: commit what the run left uncommitted, merge its branch
+/// into the base, and mark the task done. The worktree goes afterwards, with
+/// `task_cleanup`, once the frontend has closed the tab on it.
+#[tauri::command]
+pub async fn task_merge(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String) -> Result<String, String> {
+    let root = task_root(&ws, &root)?;
+    crate::git::off_thread(move || merge(&app, &root, &id)).await
+}
+
+/// Remove the latest run's worktree and branch. `force` is Discard: the work
+/// goes with them, which the user confirmed. Without it, git's refusals stand.
+fn cleanup(app: &AppHandle, root: &Path, id: &str, force: bool) -> Result<String, String> {
+    let run = latest_run(root, id)?;
+    let dir = worktree::worktrees_dir()?;
+    let wt = Path::new(&run.worktree);
+    let mut said = Vec::new();
+    // Only a worktree Aditor made, under its own folder.
+    if worktree::info(wt, &dir).is_some() {
+        let path = path_string(&canonicalize(wt).map_err(|e| e.to_string())?);
+        let args: Vec<&str> = if force {
+            vec!["worktree", "remove", "--force", &path]
+        } else {
+            vec!["worktree", "remove", &path]
+        };
+        match run_git(root, &args, None) {
+            Ok(_) => {
+                if let Some(parent) = wt.parent() {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            Err(e) => said.push(format!("The worktree was kept: {e}")),
+        }
+    }
+    if branch_exists(&Repository::open(root).map_err(|e| e.to_string())?, &run.branch) {
+        let flag = if force { "-D" } else { "-d" };
+        if let Err(e) = run_git(root, &["branch", flag, &run.branch], None) {
+            said.push(format!("Kept branch {}: {e}", run.branch));
+        }
+    }
+    if force {
+        update_run(root, id, &run.session, |r| {
+            r.outcome = "abandoned".into();
+            r.ended.get_or_insert_with(now_iso);
+        })?;
+        write_status(root, id, "todo")?;
+    }
+    emit_changed(app, root);
+    Ok(said.join(" "))
+}
+
+#[tauri::command]
+pub async fn task_cleanup(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    discard: bool,
+) -> Result<String, String> {
+    let root = task_root(&ws, &root)?;
+    crate::git::off_thread(move || cleanup(&app, &root, &id, discard)).await
+}
+
+/// Send back: the feedback goes to the run's session. A review it is waiting
+/// on is answered with it; a session at its prompt has it typed in; one that
+/// has exited is the frontend's to resume, with the feedback as its prompt.
+/// Answers "answered", "typed" or "exited".
+#[tauri::command]
+pub async fn task_send_back(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    feedback: String,
+) -> Result<String, String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || {
+        let state = app.state::<TaskState>();
+        let Some((pty, link)) = state.pty_for(&root, &id) else {
+            return Ok("exited".to_string());
+        };
+        let mcp = app.state::<crate::mcp::McpServer>();
+        let how = if mcp.answer_review(&pty, json!({ "decision": "changes_requested", "comment": feedback })) {
+            "answered"
+        } else {
+            let registry = app.state::<std::sync::Arc<crate::pty::PtyRegistry>>();
+            let body = feedback.replace("\r\n", "\n");
+            registry.write(&pty, format!("\x1b[200~{}\x1b[201~", body.trim_end()).into_bytes())?;
+            // The TUI takes the paste first; Enter on its heels can beat it.
+            std::thread::sleep(Duration::from_millis(80));
+            registry.write(&pty, b"\r".to_vec())?;
+            "typed"
+        };
+        transition(&app, &link, &[], "running", "in_progress");
+        Ok(how.to_string())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "---\nid: t_7f3k2q            # stable, never reused\ntitle: Dark mode for the diff viewer\nstatus: todo            # see 7.3\nlabels: [ui, \"a, b\"]\nexternal:\n  provider: linear\n  url: https://linear.app/x\n---\n\n## Goal\nIt follows the theme.\r\n\n## Acceptance criteria\n- [ ] Diff viewer follows the app theme\n- [x] No hard-coded colours\n\n```\n- [ ] not a box\n```\n\n## Relevant files\n- [ ] stray box\n";
+
+    #[test]
+    fn parses_frontmatter_and_keeps_the_body() {
+        let doc = Doc::parse(SAMPLE);
+        assert_eq!(doc.get("id").as_deref(), Some("t_7f3k2q"));
+        assert_eq!(doc.get("status").as_deref(), Some("todo"));
+        assert_eq!(doc.list("labels"), vec!["ui", "a, b"]);
+        assert_eq!(doc.nested("external", "url").as_deref(), Some("https://linear.app/x"));
+        assert!(doc.body.starts_with("\n## Goal"));
+        assert_eq!(doc.render(), SAMPLE);
+    }
+
+    #[test]
+    fn setting_a_key_keeps_its_comment_and_the_body_bytes() {
+        let mut doc = Doc::parse(SAMPLE);
+        let body = doc.body.clone();
+        doc.set("status", "in_progress");
+        doc.set("priority", "high");
+        assert!(doc.front.contains(&"status: in_progress  # see 7.3".to_string()));
+        assert_eq!(doc.front.last().map(String::as_str), Some("priority: high"));
+        assert_eq!(doc.body, body);
+        let again = Doc::parse(&doc.render());
+        assert_eq!(again.get("status").as_deref(), Some("in_progress"));
+    }
+
+    #[test]
+    fn quotes_what_would_not_read_back() {
+        assert_eq!(yaml_str("Plain title"), "Plain title");
+        assert_eq!(yaml_str("Fix: the thing"), "\"Fix: the thing\"");
+        assert_eq!(yaml_str("yes"), "\"yes\"");
+        assert_eq!(yaml_str("42"), "\"42\"");
+        assert_eq!(yaml_str("say \"hi\""), "say \"hi\"");
+        for s in ["Fix: the thing", "- dash", "#hash", "a \"q\" b: c"] {
+            assert_eq!(scalar(&yaml_str(s)), s);
+        }
+        assert_eq!(flow_list(&yaml_list(&["a".into(), "b, c".into()])), vec!["a", "b, c"]);
+    }
+
+    #[test]
+    fn criteria_come_from_their_section_and_skip_code() {
+        let c = criteria_of(&Doc::parse(SAMPLE).body);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].text, "Diff viewer follows the app theme");
+        assert!(!c[0].done && c[1].done);
+        assert_eq!(c[1].at, 1);
+        // Without the section, every box counts.
+        let all = criteria_of("- [ ] a\n* [x] b\n1. [ ] c\n-[ ] no\n");
+        assert_eq!(all.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn ticks_one_checkbox_in_place() {
+        let body = Doc::parse(SAMPLE).body;
+        let out = set_checkbox(&body, 0, true).unwrap();
+        assert!(out.contains("- [x] Diff viewer follows"));
+        assert_eq!(out.len(), body.len());
+        let out = set_checkbox(&out, 1, false).unwrap();
+        assert!(out.contains("- [ ] No hard-coded"));
+        assert!(out.contains("It follows the theme.\r\n"));
+        assert!(set_checkbox(&body, 9, true).is_err());
+    }
+
+    #[test]
+    fn notes_go_at_the_end_of_their_section() {
+        let body = "## Goal\nx\n\n## Notes\n<!-- newest last -->\n- one\n\n## After\ny\n";
+        let out = append_note(body, "two");
+        assert_eq!(out, "## Goal\nx\n\n## Notes\n<!-- newest last -->\n- one\n- two\n\n## After\ny\n");
+        let out = append_note("## Goal\nx\n\n", "first");
+        assert_eq!(out, "## Goal\nx\n\n## Notes\n- first\n");
+    }
+
+    #[test]
+    fn slugs_and_ids() {
+        assert_eq!(slug("Dark mode for the diff viewer!"), "dark-mode-for-the-diff-viewer");
+        assert_eq!(slug("  --  "), "task");
+        let id = new_session_id();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.as_bytes()[14], b'4');
+        assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso(1_796_206_440), "2026-12-02T10:14:00Z");
+    }
+
+    /// A run's lifecycle as git sees it: no work, then work, then merged.
+    #[test]
+    fn tells_work_and_merges_apart() {
+        let dir = std::env::temp_dir().join(format!("aditor-task-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        std::fs::create_dir_all(dir.join("wt")).unwrap();
+        let dir = canonicalize(&dir).unwrap();
+        let repo_dir = dir.join("proj");
+        let git = |at: &Path, args: &[&str]| run_git(at, args, None).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "t@example.com"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git(&repo_dir, args);
+        }
+        std::fs::write(repo_dir.join("a.txt"), "one\n").unwrap();
+        git(&repo_dir, &["add", "-A"]);
+        git(&repo_dir, &["commit", "-q", "-m", "first"]);
+        let start = git(&repo_dir, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let info = worktree::create_at(&repo_dir, "task/x", &dir.join("wt"), true).unwrap();
+        let wt = PathBuf::from(&info.path);
+        let run = Run {
+            session: new_session_id(),
+            agent: "claude".into(),
+            branch: "task/x".into(),
+            base: "main".into(),
+            base_commit: Some(start.clone()),
+            worktree: info.path.clone(),
+            started: now_iso(),
+            ended: None,
+            outcome: "running".into(),
+            cost_usd: None,
+        };
+        let repo = Repository::open(&repo_dir).unwrap();
+        assert!(!work_exists(&wt, Some(&start)));
+        assert!(!merged(&repo, &run), "an untouched branch is not a merge");
+
+        std::fs::write(wt.join("b.txt"), "two\n").unwrap();
+        assert!(work_exists(&wt, Some(&start)), "uncommitted work counts");
+        git(&wt, &["add", "-A"]);
+        git(&wt, &["commit", "-q", "-m", "second"]);
+        assert!(work_exists(&wt, Some(&start)), "so do commits");
+        assert!(!merged(&repo, &run));
+
+        git(&repo_dir, &["merge", "-q", "--no-edit", "task/x"]);
+        assert!(merged(&repo, &run));
+        let _ = run_git(&repo_dir, &["worktree", "remove", "--force", &info.path], None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creates_and_updates_a_task_file() {
+        let dir = std::env::temp_dir().join(format!("aditor-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = create_in(
+            &dir,
+            Draft { title: "Export: OPML".into(), body: Some("Feeds out.".into()), ..Draft::default() },
+        )
+        .unwrap();
+        assert!(t.file.ends_with("export-opml.md"));
+        assert_eq!(t.title, "Export: OPML");
+        assert_eq!(t.status, "todo");
+        assert!(t.body.contains("## Goal\nFeeds out.\n"));
+        let again = create_in(&dir, Draft { title: "Export: OPML".into(), ..Draft::default() }).unwrap();
+        assert!(again.file.ends_with("export-opml-2.md"));
+
+        let crit = t.criteria[0].at;
+        let u = update_in(
+            &dir,
+            &t.id,
+            &Patch { status: Some("review".into()), check: Some(Check { at: crit, done: true }), ..Patch::default() },
+        )
+        .unwrap();
+        assert_eq!(u.status, "review");
+        assert!(u.criteria[0].done);
+        assert!(update_in(&dir, &t.id, &Patch { status: Some("bogus".into()), ..Patch::default() }).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

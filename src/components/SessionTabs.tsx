@@ -14,6 +14,8 @@ export interface SessionTab {
   busy: boolean;
   /** It finished, or is blocked on the user, while you were elsewhere. */
   attention: Attention | null;
+  /** A backlog task's run: its status, shown as the task's glyph. */
+  task?: { glyph: string; status: string; title: string };
 }
 
 /** A file open as a tab, after the sessions -- IntelliJ's editor tabs. */
@@ -23,6 +25,8 @@ export interface FileTab {
   label: string;
   /** Relative to the project, for the tooltip. */
   title: string;
+  /** A task or review tab: the task's glyph in place of a file icon. */
+  glyph?: { text: string; status: string };
 }
 
 interface Props {
@@ -162,13 +166,14 @@ export function SessionTabs({
             aria-selected={activeFile === null && t.key === activeKey}
             data-exited={t.exited}
             title={
-              t.exited
+              (t.task ? `${t.task.title}\n` : "") +
+              (t.exited
                 ? `${t.label} (exited)`
                 : t.attention === "waiting"
                   ? `${t.label} (needs you)`
                   : t.attention === "done"
                     ? `${t.label} (finished)`
-                    : t.label
+                    : t.label)
             }
             onClick={() => onSelect(t.key)}
             // Middle-click closes, as in a browser or an IDE.
@@ -178,6 +183,11 @@ export function SessionTabs({
               onClose(t.key);
             }}
           >
+            {t.task && (
+              <span className="session-tab-glyph" data-status={t.task.status} aria-hidden>
+                {t.task.glyph}
+              </span>
+            )}
             {t.attention ? (
               <span className="session-tab-dot" data-attention={t.attention} aria-hidden />
             ) : (
@@ -212,7 +222,13 @@ export function SessionTabs({
               onCloseFile(f.path);
             }}
           >
-            <FileIcon name={f.path.slice(f.path.lastIndexOf("/") + 1)} isDir={false} open={false} />
+            {f.glyph ? (
+              <span className="session-tab-glyph" data-status={f.glyph.status} aria-hidden>
+                {f.glyph.text}
+              </span>
+            ) : (
+              <FileIcon name={f.path.slice(f.path.lastIndexOf("/") + 1)} isDir={false} open={false} />
+            )}
             <span className="session-tab-label">{f.label}</span>
             <button
               className="session-tab-close"

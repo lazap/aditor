@@ -28,8 +28,9 @@ if (highlight.module) StyleModule.mount(document, highlight.module);
  * page can reach the backend, so a README's raw `<script>` or `onerror` must
  * never run: everything goes through DOMPurify.
  */
-const render = (text: string): string =>
+export const renderMarkdown = (text: string): string =>
   DOMPurify.sanitize(marked.parse(text, { gfm: true, async: false }));
+const render = renderMarkdown;
 
 const slug = (s: string): string =>
   s
@@ -50,7 +51,7 @@ function addHeadingIds(host: HTMLElement) {
 }
 
 /** Colour fenced blocks with the editor's own highlighting, as it loads. */
-function highlightBlocks(host: HTMLElement, isStale: () => boolean) {
+export function highlightBlocks(host: HTMLElement, isStale: () => boolean) {
   for (const code of host.querySelectorAll<HTMLElement>("pre > code[class*='language-']")) {
     const lang = /language-(\S+)/.exec(code.className)?.[1];
     if (!lang) continue;

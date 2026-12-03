@@ -28,6 +28,8 @@ interface Props {
    * instead of HEAD against the working tree.
    */
   commit?: { id: string; oldPath: string | null };
+  /** A diff already in hand -- a task run's against its base -- to show as is. */
+  given?: FileDiff;
 }
 
 function formatBytes(n: number): string {
@@ -50,6 +52,7 @@ export function DiffViewer({
   autoFocus,
   focusToken,
   commit,
+  given,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<EditorView | MergeView | null>(null);
@@ -87,6 +90,11 @@ export function DiffViewer({
   const commitId = commit?.id;
   const oldPath = commit?.oldPath ?? null;
   useEffect(() => {
+    if (given) {
+      setError(null);
+      setDiff(given);
+      return;
+    }
     let stale = false;
     setError(null);
     const load = commitId
@@ -98,7 +106,7 @@ export function DiffViewer({
     return () => {
       stale = true;
     };
-  }, [root, path, refreshToken, commitId, oldPath]);
+  }, [root, path, refreshToken, commitId, oldPath, given]);
 
   useEffect(() => {
     const host = hostRef.current;

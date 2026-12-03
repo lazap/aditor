@@ -30,7 +30,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, State, WebviewWindow};
 
 use crate::fs::{workspace_root, Workspace};
 use crate::mcp::{McpServer, PROMPT_TIMEOUT};
@@ -129,6 +129,13 @@ impl PtyRegistry {
             .collect();
         runs.sort_by_key(|r| std::cmp::Reverse(r.0));
         runs.into_iter().map(|(_, log)| log).collect()
+    }
+
+    /// Queue bytes for session `id`'s input, as `pty_write` does.
+    pub fn write(&self, id: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(id).ok_or("That session is no longer open.")?;
+        session.input.send(bytes).map_err(|_| "session closed".to_string())
     }
 
     /// Session `id`'s run output, if it is a run.
@@ -528,7 +535,8 @@ const TASKS_NUDGE: &str = "You are running inside Aditor, an editor built around
     of asking in prose. Call `request_review` only when the user asked to review changes \
     before you go on. The user's dev servers, test runs and builds run in Aditor too: when \
     they mention an error from one, read it with `read_run_output` instead of asking them \
-    to paste it.";
+    to paste it. When you notice a problem unrelated to what you are doing, file it in the \
+    project's backlog with `create_task` rather than fixing it or letting it scroll away.";
 
 /// A Claude Code session id: a UUID. Checked rather than trusted, since it
 /// lands on a shell command line.
@@ -540,14 +548,32 @@ fn is_session_id(s: &str) -> bool {
         })
 }
 
+/// How a session starts, beyond which agent: what it continues, the session
+/// id it takes, and the first message it is given.
+#[derive(Default)]
+struct Start<'a> {
+    resume: Option<&'a str>,
+    session_id: Option<&'a str>,
+    prompt: Option<&'a str>,
+}
+
 /// Extra arguments for the agent in PTY `id`, unquoted. Only Claude Code is
 /// wired to Aditor's MCP server, and only it can resume.
-fn agent_args(command: Option<&str>, resume: Option<&str>, mcp_config: &str) -> Vec<String> {
+fn agent_args(command: Option<&str>, start: &Start, mcp_config: &str) -> Vec<String> {
     match command {
         Some("claude") => {
             let mut args = Vec::new();
-            if let Some(r) = resume {
+            // The first message, as the positional prompt: typing it into the
+            // TUI would race its startup. First of all, so neither a flag's
+            // value nor the variadic `--mcp-config` can take it. A leading
+            // dash would read as a flag; a space in front keeps it a prompt.
+            if let Some(p) = start.prompt.filter(|p| !p.trim().is_empty()) {
+                args.push(if p.starts_with('-') { format!(" {p}") } else { p.to_string() });
+            }
+            if let Some(r) = start.resume {
                 args.extend(["--resume".to_string(), r.to_string()]);
+            } else if let Some(s) = start.session_id {
+                args.extend(["--session-id".to_string(), s.to_string()]);
             }
             // `--mcp-config` is variadic, so it goes last: anything after it
             // that is not a flag would be read as one more config.
@@ -563,33 +589,56 @@ fn agent_args(command: Option<&str>, resume: Option<&str>, mcp_config: &str) -> 
     }
 }
 
+/// Spawn an agent, or a plain shell with no `command`, in `cwd`.
+///
+/// For Claude Code, `session_id` names the new session and `prompt` is its
+/// first message. `task` makes it a backlog task's run: the task follows what
+/// the session does (see `tasks.rs`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn pty_spawn(
     window: WebviewWindow,
     registry: State<'_, Arc<PtyRegistry>>,
     mcp: State<'_, McpServer>,
+    ws: State<'_, Workspace>,
     command: Option<String>,
     cwd: String,
     cols: u16,
     rows: u16,
     resume: Option<String>,
+    session_id: Option<String>,
+    prompt: Option<String>,
+    task: Option<crate::tasks::TaskRef>,
     on_event: Channel<PtyEvent>,
 ) -> Result<String, String> {
-    if let Some(r) = &resume {
-        if !is_session_id(r) {
-            return Err(format!("{r} is not a session id"));
+    for s in [&resume, &session_id].into_iter().flatten() {
+        if !is_session_id(s) {
+            return Err(format!("{s} is not a session id"));
         }
     }
     let pair = open_pty(cols, rows)?;
 
     // Allocated before the spawn: the agent's MCP URL carries it.
     let id = registry.new_id();
-    let args = agent_args(command.as_deref(), resume.as_deref(), &mcp.config_for(&id));
+    let start = Start {
+        resume: resume.as_deref(),
+        session_id: session_id.as_deref(),
+        prompt: prompt.as_deref(),
+    };
+    let args = agent_args(command.as_deref(), &start, &mcp.config_for(&id));
     let child = pair
         .slave
         .spawn_command(shell_command(command.as_deref(), &args, &cwd)?)
         .map_err(|e| format!("spawn failed: {e}"))?;
+    // Linked before any output, so the first status report already counts.
+    if let (Some(t), Some(session)) = (&task, resume.as_deref().or(session_id.as_deref())) {
+        if command.as_deref() == Some("claude") {
+            let work = prompt.as_deref().is_some_and(|p| !p.trim().is_empty());
+            // The agent is running either way; a task that cannot be linked
+            // only misses its status updates.
+            let _ = crate::tasks::link(window.app_handle(), &ws, &id, t, session, Path::new(&cwd), work);
+        }
+    }
     start_session(
         &window,
         &registry,
@@ -750,6 +799,8 @@ fn start_session(
     // to emit early, since the ticker owns the deadline.
     {
         let events = on_event;
+        let app = window.app_handle().clone();
+        let exit_id = id.clone();
         std::thread::spawn(move || {
             let (lock, arrived) = &*outbox;
             let mut buf = [0u8; READ_BUF];
@@ -787,6 +838,7 @@ fn start_session(
                 log.lock().unwrap().exit = Some(code);
             }
             let _ = events.send(PtyEvent::Exit { code });
+            crate::tasks::on_exit(&app, &exit_id);
         });
     }
 
@@ -990,7 +1042,7 @@ mod tests {
     #[test]
     fn resume_goes_before_the_variadic_mcp_config() {
         let id = "cbff751a-17a4-496c-970a-b21039d0cd30";
-        let args = agent_args(Some("claude"), Some(id), "{}");
+        let args = agent_args(Some("claude"), &Start { resume: Some(id), ..Start::default() }, "{}");
         let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert!(at("--resume") < at("--mcp-config"));
         assert_eq!(args[at("--resume") + 1], id);
@@ -999,8 +1051,23 @@ mod tests {
 
     #[test]
     fn other_agents_get_no_arguments() {
-        assert!(agent_args(Some("opencode"), None, "{}").is_empty());
-        assert!(agent_args(None, None, "{}").is_empty());
+        let start = Start { prompt: Some("hi"), ..Start::default() };
+        assert!(agent_args(Some("opencode"), &start, "{}").is_empty());
+        assert!(agent_args(None, &Start::default(), "{}").is_empty());
+    }
+
+    #[test]
+    fn a_task_run_starts_with_its_prompt_and_session_id() {
+        let id = "cbff751a-17a4-496c-970a-b21039d0cd30";
+        let start = Start { session_id: Some(id), prompt: Some("Implement it"), ..Start::default() };
+        let args = agent_args(Some("claude"), &start, "{}");
+        assert_eq!(args[0], "Implement it");
+        let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+        assert_eq!(args[at("--session-id") + 1], id);
+        assert!(at("--session-id") < at("--mcp-config"));
+        // A prompt that looks like a flag stays a prompt.
+        let start = Start { prompt: Some("--help me"), ..Start::default() };
+        assert_eq!(agent_args(Some("claude"), &start, "{}")[0], " --help me");
     }
 
     #[cfg(unix)]

@@ -97,3 +97,49 @@ function relativeTo(root: string, path: string): string {
   const prefix = root.endsWith("/") ? root : `${root}/`;
   return path.startsWith(prefix) ? path.slice(prefix.length) : path;
 }
+
+// ------------------------------------------------------------------- task ---
+
+/**
+ * The `task` context group, for the prompt a backlog task's run starts with.
+ * Filled only there: everywhere else `{{task…}}` means nothing to us and is
+ * left as written, like any other unknown token.
+ */
+export const TASK_KEYS = [
+  "task",
+  "task.title",
+  "task.id",
+  "task.criteria",
+  "task.verify",
+  "task.url",
+] as const;
+export type TaskKey = (typeof TASK_KEYS)[number];
+
+export type TaskContext = Record<TaskKey, string>;
+
+const isTaskKey = (s: string): s is TaskKey => (TASK_KEYS as readonly string[]).includes(s);
+
+/** Fill the task placeholders; everything else is left standing. */
+export function fillTask(body: string, ctx: TaskContext): string {
+  return body.replace(TOKEN, (whole, ask: string, name: string) =>
+    !ask && isTaskKey(name) ? ctx[name] : whole,
+  );
+}
+
+/** A markdown section's text, without its heading: `## Acceptance criteria`. */
+export function section(body: string, title: string): string {
+  const lines = body.split("\n");
+  const start = lines.findIndex((l) => {
+    const m = /^(#{1,6})\s+(.*)$/.exec(l.trim());
+    return !!m && m[2].trim().toLowerCase().startsWith(title.toLowerCase());
+  });
+  if (start < 0) return "";
+  const level = /^#+/.exec(lines[start].trim())![0].length;
+  const end = lines.findIndex(
+    (l, i) => i > start && /^(#{1,6})\s/.test(l.trim()) && /^#+/.exec(l.trim())![0].length <= level,
+  );
+  return lines
+    .slice(start + 1, end < 0 ? undefined : end)
+    .join("\n")
+    .trim();
+}

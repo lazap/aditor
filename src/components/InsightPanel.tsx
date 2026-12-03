@@ -6,6 +6,15 @@ import { chordHint } from "../shortcuts/store";
 import { AgentSessions, useAgentSessions } from "./AgentSessions";
 import { AgentSubagents, runningSubagents } from "./AgentSubagents";
 import { AgentTasks, useAgentTasks } from "./AgentTasks";
+import { formatCost, STATUS_GLYPH, type Task } from "../tasks/api";
+
+/** The backlog task the session on screen implements. */
+export interface TaskCard {
+  task: Task;
+  /** Its Claude Code session, whose spend is the run's cost so far. */
+  sessionId: string;
+  onOpen(): void;
+}
 
 interface Props {
   agent: AgentInfo | null;
@@ -15,6 +24,7 @@ interface Props {
   /** A session row's Resume: continue it, or show the tab it runs in. */
   onResume(session: SessionSummary): void;
   onClose(): void;
+  task?: TaskCard | null;
 }
 
 /** Tab glyphs, drawn like the rail's: stroked in `currentColor`. */
@@ -59,7 +69,7 @@ const HEADINGS: Record<InsightTab, string> = {
  * The right-hand agent panel: whichever tab is selected, with the tab strip on
  * the window's outer edge -- the rail's strip, mirrored.
  */
-export function InsightPanel({ agent, onClose, ...info }: Props) {
+export function InsightPanel({ agent, onClose, task, ...info }: Props) {
   const tab = useSetting((s) => s.layout.insightTab);
   const tasks = useAgentTasks();
   const { data, error, patchLimits } = useAgentSessions(
@@ -99,6 +109,7 @@ export function InsightPanel({ agent, onClose, ...info }: Props) {
           />
         </div>
         <div className="insight-body" hidden={tab !== "tasks"}>
+          {task && <TaskCardView card={task} cost={sessions.find((s) => s.id === task.sessionId)?.totals.costUsd ?? null} />}
           <AgentTasks agent={agent} tasks={tasks} />
         </div>
         <div className="insight-body" hidden={tab !== "subagents"}>
@@ -145,5 +156,26 @@ export function InsightPanel({ agent, onClose, ...info }: Props) {
         </button>
       </nav>
     </>
+  );
+}
+
+/** The task behind the session: what it is, how far along, what it cost. */
+function TaskCardView({ card, cost }: { card: TaskCard; cost: number | null }) {
+  const { task } = card;
+  const done = task.criteria.filter((c) => c.done).length;
+  return (
+    <button className="task-card" onClick={card.onOpen} title="Open the task">
+      <span className="task-card-glyph" data-status={task.status} aria-hidden>
+        {STATUS_GLYPH[task.status]}
+      </span>
+      <span className="task-card-body">
+        <span className="task-card-title">{task.title}</span>
+        <span className="task-card-meta">
+          {task.criteria.length > 0 && `${done}/${task.criteria.length} criteria`}
+          {task.criteria.length > 0 && cost !== null && " · "}
+          {cost !== null && formatCost(cost)}
+        </span>
+      </span>
+    </button>
   );
 }

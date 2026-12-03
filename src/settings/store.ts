@@ -243,7 +243,7 @@ export function normalize(raw: unknown): { value: Settings; changed: boolean } {
           ? layout.railWidth
           : DEFAULTS.layout.railWidth,
       railTab:
-        layout.railTab === "files" || layout.railTab === "git"
+        layout.railTab === "files" || layout.railTab === "git" || layout.railTab === "backlog"
           ? layout.railTab
           : DEFAULTS.layout.railTab,
       insightOpen:
@@ -322,6 +322,7 @@ export function normalize(raw: unknown): { value: Settings; changed: boolean } {
       src.settingsTab === "shortcuts"
         ? src.settingsTab
         : DEFAULTS.settingsTab,
+    taskPrompt: typeof src.taskPrompt === "string" && src.taskPrompt.trim() ? src.taskPrompt : null,
   };
 
   // Before custom themes, appearance named the theme itself.

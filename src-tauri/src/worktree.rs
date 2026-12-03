@@ -21,15 +21,15 @@ use crate::fs::{Workspace, workspace_root};
 use crate::platform::{canonicalize, path_string};
 use crate::git::{check_name, off_thread, run_git};
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Debug, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeInfo {
     /// The worktree's own root, canonical, as `open_workspace` will return it.
-    path: String,
+    pub(crate) path: String,
     /// None on a detached HEAD.
-    branch: Option<String>,
+    pub(crate) branch: Option<String>,
     /// The main checkout it was made from.
-    main: String,
+    pub(crate) main: String,
     /// The main checkout's folder name, for the tab label.
     repo: String,
 }
@@ -42,7 +42,7 @@ pub struct Removed {
     branch_kept: Option<String>,
 }
 
-fn worktrees_dir() -> Result<PathBuf, String> {
+pub(crate) fn worktrees_dir() -> Result<PathBuf, String> {
     crate::platform::home_dir()
         .map(|h| h.join(".aditor").join("worktrees"))
         .ok_or_else(|| "no home directory".to_string())
@@ -58,7 +58,22 @@ fn main_root(repo: &Repository) -> Result<PathBuf, String> {
         .ok_or_else(|| "The repository has no working tree.".to_string())
 }
 
+/// The main checkout of the linked worktree at `path`; None for anything else.
+pub(crate) fn main_of(path: &Path) -> Option<PathBuf> {
+    let repo = Repository::open(path).ok()?;
+    if !repo.is_worktree() {
+        return None;
+    }
+    main_root(&repo).ok()
+}
+
 fn create(root: &Path, name: &str, base: &Path) -> Result<WorktreeInfo, String> {
+    create_at(root, name, base, true)
+}
+
+/// A worktree on branch `name`: a new branch off HEAD, or with `new_branch`
+/// false, one that already exists -- a task run picking up its earlier work.
+pub(crate) fn create_at(root: &Path, name: &str, base: &Path, new_branch: bool) -> Result<WorktreeInfo, String> {
     check_name(name, "branch name")?;
     let repo = Repository::discover(root).map_err(|_| "This project is not a git repository.".to_string())?;
     if repo.head().ok().and_then(|h| h.peel_to_commit().ok()).is_none() {
@@ -78,14 +93,18 @@ fn create(root: &Path, name: &str, base: &Path) -> Result<WorktreeInfo, String> 
     }
     std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let path_str = path.to_string_lossy().to_string();
-    run_git(root, &["worktree", "add", "-b", name, &path_str, "HEAD"], None)?;
+    if new_branch {
+        run_git(root, &["worktree", "add", "-b", name, &path_str, "HEAD"], None)?;
+    } else {
+        run_git(root, &["worktree", "add", &path_str, name], None)?;
+    }
     info(&path, base).ok_or_else(|| format!("git made {path_str}, but it is not a worktree."))
 }
 
 /// `Some` only for a worktree Aditor made: under `base`, and a linked worktree
 /// rooted exactly at `path`. Anything else -- a plain repo, a worktree the user
 /// made elsewhere -- is just a project.
-fn info(path: &Path, base: &Path) -> Option<WorktreeInfo> {
+pub(crate) fn info(path: &Path, base: &Path) -> Option<WorktreeInfo> {
     let base = canonicalize(base).ok()?;
     let path = canonicalize(path).ok()?;
     if !path.starts_with(&base) {

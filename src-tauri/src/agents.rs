@@ -1087,6 +1087,40 @@ fn claude_sessions(root: &Path, state: &AgentState, ptys: &PtyRegistry) -> Agent
     AgentSessions { supported: true, sessions, limits }
 }
 
+/// What Claude Code session `id`, started in `cwd`, has spent so far, its
+/// subagents included: a task run's cost, recorded when its session ends.
+pub(crate) fn session_cost(state: &AgentState, cwd: &Path, id: &str) -> Option<f64> {
+    let dir = project_dir(cwd, state)?;
+    let path = dir.join(format!("{id}.jsonl"));
+    if !path.is_file() {
+        return None;
+    }
+    let mut files = state.files.lock().unwrap();
+    let cached = files.entry(path.clone()).or_default();
+    fold_file(&path, cached);
+    let mut acc = Accum {
+        models: cached.accum.models.clone(),
+        cost_state: cached.accum.cost_state.as_ref().map(|c| CostState {
+            total_usd: c.total_usd,
+            models: c.models.clone(),
+        }),
+        ..Accum::default()
+    };
+    if let Ok(subs) = std::fs::read_dir(dir.join(id).join("subagents")) {
+        for sub in subs.flatten() {
+            let sub_path = sub.path();
+            if sub_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let sub_cached = files.entry(sub_path.clone()).or_default();
+            fold_file(&sub_path, sub_cached);
+            acc.merge_usage(&sub_cached.accum);
+        }
+    }
+    let (_, totals) = spend(&acc);
+    Some(totals.cost_usd)
+}
+
 // -------------------------------------------------------------- commands ---
 
 impl AgentState {

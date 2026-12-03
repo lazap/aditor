@@ -58,12 +58,25 @@ export function ptySpawn(
     rows: number;
     /** A Claude Code session id to continue instead of starting fresh. */
     resume?: string | null;
+    /** The id a new Claude Code session takes. */
+    sessionId?: string | null;
+    /** A new session's first message. */
+    prompt?: string | null;
+    /** A backlog task this session implements; the task follows the session. */
+    task?: { root: string; id: string } | null;
   },
   onEvent: (event: PtyEvent) => void,
 ): Promise<string> {
   const channel = new Channel<PtyEvent>();
   channel.onmessage = onEvent;
-  return invoke<string>("pty_spawn", { ...args, resume: args.resume ?? null, onEvent: channel });
+  return invoke<string>("pty_spawn", {
+    ...args,
+    resume: args.resume ?? null,
+    sessionId: args.sessionId ?? null,
+    prompt: args.prompt ?? null,
+    task: args.task ?? null,
+    onEvent: channel,
+  });
 }
 
 /** xterm hands us a JS string; encode as UTF-8 so non-ASCII input survives. */

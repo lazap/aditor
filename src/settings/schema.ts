@@ -54,7 +54,7 @@ export type KeyboardMode = "standard" | "vim";
 export type Appearance = "system" | "fixed";
 
 /** Which panel the left rail shows. */
-export type RailTab = "files" | "git";
+export type RailTab = "files" | "git" | "backlog";
 
 /** Which tab the right-hand agent panel shows. */
 export type InsightTab = "info" | "tasks" | "subagents";
@@ -146,6 +146,12 @@ export interface Settings {
   voice: Voice;
   /** Which tab the Settings dialog opens on. */
   settingsTab: SettingsTab;
+  /**
+   * The prompt a backlog task's run starts with, with its `{{task…}}`
+   * placeholders. Null is the built-in one, `DEFAULT_TASK_PROMPT`, so a
+   * better default in a later release reaches whoever never changed it.
+   */
+  taskPrompt: string | null;
 }
 
 export const EMPTY_PROJECT_STATE: ProjectState = {
@@ -189,4 +195,5 @@ export const DEFAULTS: Settings = {
   notifications: { onDone: true, onWaiting: true },
   voice: { model: "large-v3-turbo-q5_0", language: "auto" },
   settingsTab: "general",
+  taskPrompt: null,
 };

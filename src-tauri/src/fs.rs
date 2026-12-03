@@ -101,6 +101,11 @@ struct Open {
 }
 
 impl Workspace {
+    /// Every root open in some window.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.open.lock().unwrap().keys().cloned().collect()
+    }
+
     /// An editor window has gone: release every root it held. Returns the
     /// roots no window holds any more, whose other watchers must go too, as
     /// `close_workspace` does for them.
@@ -571,7 +576,7 @@ fn trashable(root: &Path, path: &str) -> Result<PathBuf, String> {
 /// The Finder method, the crate's default on macOS, asks for permission to
 /// script Finder the first time. The file manager's needs none, at the cost of
 /// Finder's Put Back.
-fn trash_context() -> trash::TrashContext {
+pub(crate) fn trash_context() -> trash::TrashContext {
     #[allow(unused_mut)]
     let mut ctx = trash::TrashContext::default();
     #[cfg(target_os = "macos")]
