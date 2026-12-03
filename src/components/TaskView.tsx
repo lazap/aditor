@@ -10,9 +10,12 @@ import {
   STATUS_LABEL,
   type Priority,
   type Run,
+  type SyncView,
   type Task,
   type TaskStatus,
 } from "../tasks/api";
+import { PROVIDER_LABEL, refLabel, type Provider } from "../trackers/api";
+import { syncWarning } from "./Backlog";
 
 export type StartMode = { background: boolean; fresh: boolean };
 
@@ -42,6 +45,10 @@ interface Props {
   onDiscard(session: string): void;
   /** A path from Relevant files, relative to the project. */
   onOpenFile(rel: string): void;
+  /** Its ticket's sync, for a linked task. */
+  sync?: SyncView;
+  /** Pull its ticket now; absent when its tracker is not connected. */
+  onRefreshTicket?(): void;
 }
 
 const OUTCOME_LABEL: Record<Run["outcome"], string> = {
@@ -105,6 +112,8 @@ export function TaskView({
   onOpenSession,
   onDiscard,
   onOpenFile,
+  sync,
+  onRefreshTicket,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
@@ -228,9 +237,29 @@ export function TaskView({
             </span>
           ))}
           {task.url && (
-            <button className="backlog-badge link" onClick={() => void openUrl(task.url!)}>
-              {task.externalRef ?? "ticket"}
+            <button
+              className="backlog-badge link"
+              title={`Open in ${PROVIDER_LABEL[task.provider as Provider] ?? "the tracker"}`}
+              onClick={() => void openUrl(task.url!)}
+            >
+              {task.externalRef ? refLabel(task.provider, task.externalRef) : "ticket"}
+              {task.externalState ? ` · ${task.externalState}` : ""}
             </button>
+          )}
+          {task.provider && onRefreshTicket && (
+            <button
+              className="backlog-badge link"
+              data-spinning={!!sync?.syncing}
+              title="Pull the ticket's title, state and description now"
+              onClick={onRefreshTicket}
+            >
+              ⟳
+            </button>
+          )}
+          {syncWarning(sync) && (
+            <span className="backlog-badge warn" title={syncWarning(sync)!}>
+              ⚠ {sync?.error ? "not pushed" : "ticket"}
+            </span>
           )}
           {task.source === "agent" && <span className="backlog-badge">filed by agent</span>}
           <select

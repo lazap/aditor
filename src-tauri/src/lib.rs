@@ -15,6 +15,7 @@ mod settings;
 mod status;
 mod tasks;
 mod themes;
+mod trackers;
 mod voice;
 mod worktree;
 
@@ -44,6 +45,7 @@ pub fn run() {
         .manage(awake::AwakeState::default())
         .manage(voice::VoiceState::default())
         .manage(tasks::TaskState::default())
+        .manage(trackers::TrackerState::default())
         .setup(|app| {
             // Elsewhere a menu bar belongs to a window, and the page builds its
             // own: see `src/menu.ts`.
@@ -168,6 +170,15 @@ pub fn run() {
             tasks::task_push,
             tasks::task_verify,
             tasks::task_verify_stop,
+            trackers::tracker_status,
+            trackers::tracker_connect,
+            trackers::tracker_disconnect,
+            trackers::tracker_states,
+            trackers::tracker_search,
+            trackers::tracker_import,
+            trackers::tracker_refresh,
+            trackers::tracker_flush,
+            trackers::tracker_dismiss,
         ])
         // Agents run in their own process groups, so closing the window does not
         // hang them up -- without this they survive the app that spawned them.

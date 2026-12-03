@@ -3,7 +3,14 @@ import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { settingsRead, settingsWrite } from "./api";
 import { clearLegacy, hasLegacy, readLegacy } from "./legacy";
-import { DEFAULTS, type Settings } from "./schema";
+import {
+  DEFAULTS,
+  PROVIDERS,
+  type Integration,
+  type Provider,
+  type SavedQuery,
+  type Settings,
+} from "./schema";
 import { DEFAULT_TEMPLATES, TEMPLATE_SEED, type PromptTemplate } from "../templates/registry";
 
 /**
@@ -319,7 +326,8 @@ export function normalize(raw: unknown): { value: Settings; changed: boolean } {
       src.settingsTab === "general" ||
       src.settingsTab === "themes" ||
       src.settingsTab === "templates" ||
-      src.settingsTab === "shortcuts"
+      src.settingsTab === "shortcuts" ||
+      src.settingsTab === "integrations"
         ? src.settingsTab
         : DEFAULTS.settingsTab,
     taskPrompt: typeof src.taskPrompt === "string" && src.taskPrompt.trim() ? src.taskPrompt : null,
@@ -331,6 +339,15 @@ export function normalize(raw: unknown): { value: Settings; changed: boolean } {
       src.taskConcurrency <= 20
         ? src.taskConcurrency
         : DEFAULTS.taskConcurrency,
+    integrations: integrations(src.integrations),
+    trackerQueries: trackerQueries(src.trackerQueries),
+    trackerRefreshMinutes:
+      typeof src.trackerRefreshMinutes === "number" &&
+      Number.isInteger(src.trackerRefreshMinutes) &&
+      src.trackerRefreshMinutes >= 0 &&
+      src.trackerRefreshMinutes <= 240
+        ? src.trackerRefreshMinutes
+        : DEFAULTS.trackerRefreshMinutes,
   };
 
   // Before custom themes, appearance named the theme itself.
@@ -379,6 +396,46 @@ function sectionState(raw: unknown): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   for (const [id, open] of Object.entries(raw)) {
     if (typeof open === "boolean") out[id] = open;
+  }
+  return out;
+}
+
+const str = (v: unknown, fallback: string): string => (typeof v === "string" ? v : fallback);
+
+/** Each tracker's connection, field by field over its defaults. */
+function integrations(raw: unknown): Record<Provider, Integration> {
+  const src = isObject(raw) ? raw : {};
+  const out = {} as Record<Provider, Integration>;
+  for (const p of PROVIDERS) {
+    const d = DEFAULTS.integrations[p];
+    const v = isObject(src[p]) ? src[p] : {};
+    const m = isObject(v.mapping) ? v.mapping : {};
+    out[p] = {
+      connected: typeof v.connected === "boolean" ? v.connected : d.connected,
+      account: typeof v.account === "string" ? v.account : null,
+      push: typeof v.push === "boolean" ? v.push : d.push,
+      mapping: {
+        in_progress: str(m.in_progress, d.mapping.in_progress),
+        review: str(m.review, d.mapping.review),
+        done: str(m.done, d.mapping.done),
+      },
+      site: str(v.site, d.site),
+      email: str(v.email, d.email),
+      workspace: str(v.workspace, d.workspace),
+    };
+  }
+  return out;
+}
+
+function trackerQueries(raw: unknown): Record<string, SavedQuery[]> {
+  if (!isObject(raw)) return {};
+  const out: Record<string, SavedQuery[]> = {};
+  for (const [root, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue;
+    out[root] = list.filter(
+      (q): q is SavedQuery =>
+        isObject(q) && PROVIDERS.includes(q.provider as Provider) && typeof q.query === "string",
+    );
   }
   return out;
 }

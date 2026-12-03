@@ -1,16 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ContextMenu, type MenuAt, type MenuItem } from "./ContextMenu";
-import { chordHint } from "../shortcuts/store";
+import { chordFor } from "../shortcuts/store";
+import { formatChord } from "../shortcuts/keys";
 import {
   costOf,
   formatCost,
   GROUPS,
   STATUS_GLYPH,
   STATUS_LABEL,
+  type SyncView,
   type Task,
   type TaskStatus,
 } from "../tasks/api";
+import { PROVIDER_LABEL, PROVIDERS, refLabel, type Provider } from "../trackers/api";
+
+/** What a row's ⚠ says, if anything. */
+export function syncWarning(v: SyncView | undefined): string | null {
+  if (!v) return null;
+  if (v.error) return `Not pushed to the ticket yet: ${v.error}`;
+  return v.warning;
+}
 
 /** The step a task's row offers as its one button. */
 type Step = "start" | "review" | "session";
@@ -40,7 +50,17 @@ interface Props {
   planning: string[];
   /** Claude Code is what runs a task; without it, Start is offered disabled. */
   canStart: boolean;
+  /** Linked tasks' sync with their tickets, by task id. */
+  sync: Record<string, SyncView>;
+  /** A refresh from the trackers is going. */
+  refreshing: boolean;
+  /** Trackers connected on this machine. */
+  trackers: Provider[];
   onNew(): void;
+  onImport(provider: Provider): void;
+  onRefresh(): void;
+  onRefreshTask(id: string): void;
+  onDismissSync(id: string): void;
   onOpen(id: string): void;
   onStart(id: string, background: boolean): void;
   onPlan(id: string): void;
@@ -65,7 +85,14 @@ export function Backlog({
   queued,
   planning,
   canStart,
+  sync,
+  refreshing,
+  trackers,
   onNew,
+  onImport,
+  onRefresh,
+  onRefreshTask,
+  onDismissSync,
   onOpen,
   onStart,
   onPlan,
@@ -80,6 +107,7 @@ export function Backlog({
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const [folded, setFolded] = useState<Set<TaskStatus>>(() => new Set(["done", "abandoned"]));
   const listRef = useRef<HTMLDivElement>(null);
+  const newChord = chordFor("task.new");
 
   const groups = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -153,8 +181,20 @@ export function Backlog({
     if (t.status !== "done") items.push({ label: "Mark done", run: () => onSetStatus(t.id, "done") });
     if (t.status !== "todo") items.push({ label: "Back to To do", run: () => onSetStatus(t.id, "todo") });
     if (t.status !== "abandoned") items.push({ label: "Abandon", run: () => onSetStatus(t.id, "abandoned") });
+    if (t.provider) {
+      items.push("separator", {
+        label: "Refresh from tracker",
+        run: () => onRefreshTask(t.id),
+        disabled: !trackers.includes(t.provider as Provider),
+        hint: trackers.includes(t.provider as Provider) ? undefined : "not connected",
+      });
+    }
     if (t.url) {
-      items.push("separator", { label: "Open in tracker", run: () => void openUrl(t.url!) });
+      if (!t.provider) items.push("separator");
+      items.push({ label: "Open in tracker", run: () => void openUrl(t.url!) });
+    }
+    if (syncWarning(sync[t.id])) {
+      items.push({ label: "Dismiss sync warning", run: () => onDismissSync(t.id) });
     }
     items.push("separator", { label: "Move to Trash", danger: true, hint: "⌫", run: () => onTrash(t.id) });
     return items;
@@ -200,7 +240,38 @@ export function Backlog({
             }
           }}
         />
-        <button className="backlog-add" onClick={onNew} title={chordHint("New task", "task.new")} aria-label="New task">
+        {(trackers.length > 0 || tasks.some((t) => t.provider)) && (
+          <button
+            className="backlog-add backlog-refresh"
+            data-spinning={refreshing}
+            onClick={onRefresh}
+            title="Refresh from the trackers"
+            aria-label="Refresh from the trackers"
+          >
+            ⟳
+          </button>
+        )}
+        <button
+          className="backlog-add"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            setMenu({
+              x: r.left,
+              y: r.bottom + 4,
+              items: [
+                { label: "New task", hint: newChord ? formatChord(newChord) : undefined, run: onNew },
+                "separator",
+                ...PROVIDERS.map((p) => ({
+                  label: `Import from ${PROVIDER_LABEL[p]}…`,
+                  hint: trackers.includes(p) ? undefined : "connect",
+                  run: () => onImport(p),
+                })),
+              ],
+            });
+          }}
+          title="New task or import"
+          aria-label="New task or import"
+        >
           +
         </button>
       </div>
@@ -263,7 +334,31 @@ export function Backlog({
                         {STATUS_GLYPH[t.status]}
                       </span>
                       <span className="backlog-row-title">{t.title}</span>
-                      {t.externalRef && <span className="backlog-badge">{t.externalRef}</span>}
+                      {t.externalRef &&
+                        (t.url ? (
+                          <button
+                            className="backlog-badge link"
+                            title={`Open in ${PROVIDER_LABEL[t.provider as Provider] ?? "the tracker"}${t.externalState ? ` · ${t.externalState}` : ""}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void openUrl(t.url!);
+                            }}
+                          >
+                            {refLabel(t.provider, t.externalRef)}
+                          </button>
+                        ) : (
+                          <span className="backlog-badge">{refLabel(t.provider, t.externalRef)}</span>
+                        ))}
+                      {sync[t.id]?.syncing && (
+                        <span className="backlog-sync" title="Refreshing from the tracker">
+                          ⟳
+                        </span>
+                      )}
+                      {syncWarning(sync[t.id]) && (
+                        <span className="backlog-sync warn" title={syncWarning(sync[t.id])!}>
+                          ⚠
+                        </span>
+                      )}
                       {t.source === "agent" && <span className="backlog-badge">agent</span>}
                       {t.labels.map((l) => (
                         <span key={l} className="backlog-label">

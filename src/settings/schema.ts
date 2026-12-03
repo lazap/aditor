@@ -82,7 +82,50 @@ export interface Layout {
   sections: Record<string, boolean>;
 }
 
-export type SettingsTab = "general" | "themes" | "templates" | "shortcuts";
+export type SettingsTab = "general" | "themes" | "templates" | "shortcuts" | "integrations";
+
+/** The issue trackers a backlog task can be linked to. */
+export type Provider = "github" | "linear" | "jira" | "plane";
+
+export const PROVIDERS: Provider[] = ["github", "linear", "jira", "plane"];
+
+/**
+ * Where Aditor moves a linked ticket when its task moves: a state's name in
+ * the tracker (on GitHub, `close`, `open` or `label:<name>`). Empty leaves
+ * the ticket where it is.
+ */
+export interface StateMapping {
+  in_progress: string;
+  review: string;
+  done: string;
+}
+
+/**
+ * One tracker's connection. The secret is not here: it is in the OS keychain,
+ * and only Rust reads it. Everything else is, because Rust never reads this
+ * file -- it is handed what it needs with each call.
+ */
+export interface Integration {
+  /** Credentials were there when Settings last looked; the keychain decides. */
+  connected: boolean;
+  /** Whose credentials they are, as the tracker said. */
+  account: string | null;
+  /** Push Aditor's transitions and summaries to linked tickets. Off by default. */
+  push: boolean;
+  mapping: StateMapping;
+  /** Jira: the site. Plane: the API's base URL, empty for Plane Cloud. */
+  site: string;
+  /** Jira: the account's email. */
+  email: string;
+  /** Plane: the workspace's slug. */
+  workspace: string;
+}
+
+/** A query whose matches become backlog tasks on every refresh. */
+export interface SavedQuery {
+  provider: Provider;
+  query: string;
+}
 
 /** The dictation models `voice.rs` offers; keep in step with its `MODELS`. */
 export type VoiceModel = "large-v3-turbo-q5_0" | "small.en-q5_1";
@@ -160,6 +203,14 @@ export interface Settings {
    * it waits in a queue for a slot. 0 is no limit.
    */
   taskConcurrency: number;
+  integrations: Record<Provider, Integration>;
+  /**
+   * Saved queries per project, keyed like `projects`. Yours, not the team's:
+   * "assigned to me" means you.
+   */
+  trackerQueries: Record<string, SavedQuery[]>;
+  /** How often linked tasks and saved queries refresh while Aditor is open; 0 is never. */
+  trackerRefreshMinutes: number;
 }
 
 export const EMPTY_PROJECT_STATE: ProjectState = {
@@ -206,4 +257,16 @@ export const DEFAULTS: Settings = {
   taskPrompt: null,
   planPrompt: null,
   taskConcurrency: 3,
+  integrations: {
+    github: integration({ in_progress: "label:in-progress", review: "", done: "close" }),
+    linear: integration({ in_progress: "In Progress", review: "In Review", done: "Done" }),
+    jira: integration({ in_progress: "In Progress", review: "In Review", done: "Done" }),
+    plane: integration({ in_progress: "In Progress", review: "", done: "Done" }),
+  },
+  trackerQueries: {},
+  trackerRefreshMinutes: 5,
 };
+
+function integration(mapping: StateMapping): Integration {
+  return { connected: false, account: null, push: false, mapping, site: "", email: "", workspace: "" };
+}

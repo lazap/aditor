@@ -24,3 +24,34 @@ describe("appearance migration", () => {
     expect(value.systemDark).toBe("dark");
   });
 });
+
+describe("integrations", () => {
+  it("fill each tracker field by field over its defaults", () => {
+    const { value } = normalize({
+      integrations: {
+        linear: { connected: true, account: "Ada", push: true, mapping: { review: "Code Review", done: 3 } },
+        jira: "nonsense",
+      },
+    });
+    expect(value.integrations.linear).toMatchObject({ connected: true, account: "Ada", push: true });
+    expect(value.integrations.linear.mapping).toEqual({
+      in_progress: "In Progress",
+      review: "Code Review",
+      done: "Done",
+    });
+    expect(value.integrations.jira.connected).toBe(false);
+    expect(value.integrations.github.mapping.done).toBe("close");
+  });
+
+  it("keep only well-formed saved queries, and a sane refresh interval", () => {
+    const { value } = normalize({
+      trackerQueries: {
+        "/p": [{ provider: "github", query: "label:agent-ready" }, { provider: "trello", query: "x" }, "x"],
+        "/q": "nope",
+      },
+      trackerRefreshMinutes: -4,
+    });
+    expect(value.trackerQueries).toEqual({ "/p": [{ provider: "github", query: "label:agent-ready" }] });
+    expect(value.trackerRefreshMinutes).toBe(5);
+  });
+});

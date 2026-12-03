@@ -61,6 +61,10 @@ cpal = "0.18"
 sha2 = "0.11"
 # Deleting from the file tree goes to the system Trash, never straight away.
 trash = "5.4.0"
+# Tracker API tokens (Linear, Jira, Plane, a GitHub token) in the OS keychain,
+# never in settings.json or the repo. `vendored` builds libdbus for the Linux
+# Secret Service, so building needs no dbus headers.
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 
 # `platform.rs`'s halves. Unix: kill(pid, 0) for the agent session registry's
 # liveness probe, and killpg to stop a run configuration with everything it

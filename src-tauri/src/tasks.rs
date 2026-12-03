@@ -161,6 +161,23 @@ impl Doc {
             None => self.front.push(line),
         }
     }
+
+    /// Set top-level `parent` to a block of `key: value` lines, each value
+    /// already formatted, in place of whatever block it had.
+    fn set_block(&mut self, parent: &str, entries: &[(&str, String)]) {
+        let mut lines = vec![format!("{parent}:")];
+        lines.extend(entries.iter().map(|(k, v)| format!("  {k}: {v}")));
+        match self.line_of(parent) {
+            Some(i) => {
+                let end = self.front[i + 1..]
+                    .iter()
+                    .position(|l| !(l.starts_with(' ') || l.starts_with('\t')))
+                    .map_or(self.front.len(), |p| i + 1 + p);
+                self.front.splice(i..end, lines);
+            }
+            None => self.front.extend(lines),
+        }
+    }
 }
 
 /// A trailing ` # comment` on a raw value, outside any quotes.
@@ -470,6 +487,12 @@ pub struct Task {
     /// The ticket, for a task linked to a tracker.
     url: Option<String>,
     external_ref: Option<String>,
+    /// github | linear | jira | plane, for a linked task.
+    provider: Option<String>,
+    /// The tracker's own state, as last pulled.
+    external_state: Option<String>,
+    /// When it was last pulled with a change.
+    synced: Option<String>,
     /// Absolute path of the task file.
     file: String,
     body: String,
@@ -506,6 +529,9 @@ impl Task {
             parent: doc.get("parent"),
             url: doc.nested("external", "url"),
             external_ref: doc.nested("external", "ref"),
+            provider: doc.nested("external", "provider"),
+            external_state: doc.nested("external", "state"),
+            synced: doc.nested("external", "synced"),
             file: path_string(file),
             criteria: criteria_of(&doc.body),
             body: doc.body.clone(),
@@ -652,7 +678,7 @@ fn new_session_id() -> String {
 }
 
 /// Now, as `2026-12-02T10:14:00Z`.
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -660,7 +686,7 @@ fn now_iso() -> String {
     iso(secs)
 }
 
-fn iso(secs: i64) -> String {
+pub(crate) fn iso(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     // Howard Hinnant's civil_from_days.
@@ -874,16 +900,17 @@ pub struct RunView {
 
 type RunStore = BTreeMap<String, Vec<Run>>;
 
-/// `~/.aditor/projects/<hash>/runs.json`, the hash being of the project root.
-fn store_path(root: &Path) -> Result<PathBuf, String> {
+/// `~/.aditor/projects/<hash>/`, the hash being of the project root: what this
+/// machine keeps of a project's tasks.
+pub(crate) fn project_dir(root: &Path) -> Result<PathBuf, String> {
     let digest = Sha256::digest(path_string(root).as_bytes());
     let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    Ok(home_dir()
-        .ok_or("no home directory")?
-        .join(".aditor")
-        .join("projects")
-        .join(hash)
-        .join("runs.json"))
+    Ok(home_dir().ok_or("no home directory")?.join(".aditor").join("projects").join(hash))
+}
+
+/// `~/.aditor/projects/<hash>/runs.json`.
+fn store_path(root: &Path) -> Result<PathBuf, String> {
+    Ok(project_dir(root)?.join("runs.json"))
 }
 
 static RUNS_GATE: Mutex<()> = Mutex::new(());
@@ -1045,7 +1072,7 @@ impl TaskState {
     }
 }
 
-fn emit_changed(app: &AppHandle, root: &Path) {
+pub(crate) fn emit_changed(app: &AppHandle, root: &Path) {
     let _ = app.emit(CHANGED, json!({ "root": path_string(root) }));
 }
 
@@ -1076,7 +1103,7 @@ pub(crate) fn project_of(cwd: &Path) -> PathBuf {
 
 /// `root` as a project whose tasks may be read: an open workspace, or the main
 /// checkout of one -- a worktree tab shows its project's backlog.
-fn task_root(ws: &Workspace, root: &str) -> Result<PathBuf, String> {
+pub(crate) fn task_root(ws: &Workspace, root: &str) -> Result<PathBuf, String> {
     if let Ok(r) = workspace_root(ws, root) {
         return Ok(r);
     }
@@ -1248,6 +1275,9 @@ fn reconcile(app: &AppHandle, root: &Path) {
                     r.ended.get_or_insert_with(now_iso);
                 });
                 let _ = write_status(root, task, "done");
+                if let Ok(t) = load(root, task) {
+                    queue_push(root, &t, "done", Some(done_comment(root, &t, run)));
+                }
             }
         }
     }
@@ -1383,6 +1413,270 @@ pub(crate) fn agent_list(root: &Path, status: Option<&str>) -> String {
     out
 }
 
+// --------------------------------------------------------- linked tasks ---
+//
+// A ticket imported from a tracker is an ordinary task file that remembers
+// it: `external` in the frontmatter, and an `## Upstream` section that follows
+// the ticket's description. A refresh touches only those and the title;
+// everything else in the file is Aditor's, and never overwritten by a pull.
+
+/// A task linked to a ticket, as a refresh sees it.
+pub(crate) struct Linked {
+    pub id: String,
+    pub provider: String,
+    pub reference: String,
+}
+
+pub(crate) fn linked_tasks(root: &Path) -> Vec<Linked> {
+    read_all(root)
+        .iter()
+        .filter_map(|(p, d)| {
+            let t = Task::from_doc(d, p);
+            Some(Linked { provider: t.provider?, reference: t.external_ref?, id: t.id })
+        })
+        .collect()
+}
+
+/// The task linked to `provider`'s ticket `reference`, if one is.
+pub(crate) fn find_linked(root: &Path, provider: &str, reference: &str) -> Option<String> {
+    linked_tasks(root)
+        .into_iter()
+        .find(|l| l.provider == provider && l.reference.eq_ignore_ascii_case(reference))
+        .map(|l| l.id)
+}
+
+/// A run of task `id` is going now.
+fn run_live(app: &AppHandle, root: &Path, id: &str) -> bool {
+    let state = app.state::<TaskState>();
+    runs_of(root, id).iter().any(|r| state.session_live(&r.session))
+}
+
+pub(crate) fn provider_name(provider: &str) -> &str {
+    match provider {
+        "github" => "GitHub",
+        "linear" => "Linear",
+        "jira" => "Jira",
+        "plane" => "Plane",
+        other => other,
+    }
+}
+
+/// A ticket's file name: deterministic, so two teammates importing the same
+/// ticket write the same file instead of two.
+fn linked_stem(provider: &str, reference: &str) -> String {
+    let prefix = if provider == "github" { "gh" } else { provider };
+    let r: String = reference
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("{prefix}-{}", r.trim_matches('-'))
+}
+
+/// The ticket's description as the `## Upstream` section. Its own headings go
+/// below level 2, so none of them ends the section early.
+fn upstream_section(provider: &str, description: &str) -> String {
+    let mut out = format!(
+        "## Upstream\n<!-- Replaced on every refresh from {}. Edit the ticket, not this section. -->\n",
+        provider_name(provider)
+    );
+    let mut fence = false;
+    for line in description.replace("\r\n", "\n").trim().lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+        }
+        match heading(line).filter(|_| !fence) {
+            Some((level, text)) => {
+                out.push_str(&"#".repeat((level + 2).min(6)));
+                out.push(' ');
+                out.push_str(text);
+            }
+            None => out.push_str(line.trim_end()),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `body` with its `## Upstream` section replaced by `section` as a whole, or
+/// with `section` added at the top when the user deleted it.
+fn replace_upstream(body: &str, section: &str) -> String {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut fence = false;
+    let (mut start, mut end) = (None, None);
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        if let Some((level, text)) = heading(line.trim_end()) {
+            match start {
+                None if level == 2 && text.eq_ignore_ascii_case("upstream") => start = Some(i),
+                Some(_) if level <= 2 => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let (before, after) = match start {
+        Some(s) => (lines[..s].concat(), lines[end.unwrap_or(lines.len())..].concat()),
+        None => {
+            let lead = lines.iter().take_while(|l| l.trim().is_empty()).count();
+            (lines[..lead].concat(), lines[lead..].concat())
+        }
+    };
+    let mut out = before;
+    out.push_str(section);
+    if !after.is_empty() {
+        out.push('\n');
+        out.push_str(&after);
+    }
+    out
+}
+
+fn external_block(doc: &mut Doc, issue: &crate::trackers::Issue, synced: Option<String>) {
+    let mut entries = vec![
+        ("provider", yaml_str(&issue.provider)),
+        ("ref", yaml_str(&issue.reference)),
+        ("url", yaml_str(&issue.url)),
+        ("state", yaml_str(&issue.state)),
+    ];
+    if let Some(s) = synced {
+        entries.push(("synced", s));
+    }
+    doc.set_block("external", &entries);
+}
+
+/// A task file for a ticket. One that is there already -- a teammate imported
+/// it, and it came with a pull -- is the task, as it stands.
+pub(crate) fn create_linked(root: &Path, issue: &crate::trackers::Issue) -> Result<Task, String> {
+    let dir = tasks_dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let file = dir.join(format!("{}.md", linked_stem(&issue.provider, &issue.reference)));
+    if file.exists() {
+        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+        return Ok(Task::from_doc(&Doc::parse(&text), &file));
+    }
+    let now = now_iso();
+    let mut doc = Doc { front: Vec::new(), body: String::new() };
+    doc.set("id", &format!("t_{}", random_base36(6)));
+    let title = issue.title.trim();
+    doc.set("title", &yaml_str(if title.is_empty() { &issue.reference } else { title }));
+    doc.set("status", if issue.closed { "done" } else { "todo" });
+    doc.set("priority", "normal");
+    doc.set("labels", "[]");
+    doc.set("created", &now);
+    doc.set("updated", &now);
+    doc.set("source", &yaml_str(&issue.provider));
+    external_block(&mut doc, issue, Some(now));
+    doc.body = format!(
+        "{}\n## Acceptance criteria\n- [ ] \n\n## Relevant files\n\n## Notes\n",
+        upstream_section(&issue.provider, &issue.body)
+    );
+    let text = doc.render();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(Task::from_doc(&doc, &file))
+}
+
+/// What a pull did to a linked task.
+pub(crate) struct Pulled {
+    /// The file changed: a new title, state or description.
+    pub changed: bool,
+    /// The ticket is closed, and the task was not done: now it is...
+    pub marked_done: bool,
+    /// ...unless a run of it is going: then this is set and the status stays.
+    pub closed_while_live: bool,
+}
+
+/// Bring task `id` up to date with its ticket: the title, the tracker's
+/// state, and `## Upstream` as a whole. The stamp moves only with a change,
+/// so a refresh that found nothing new leaves the file -- and git -- alone.
+pub(crate) fn pull(app: &AppHandle, root: &Path, id: &str, issue: &crate::trackers::Issue) -> Result<Pulled, String> {
+    let file = find(root, id)?;
+    let section = upstream_section(&issue.provider, &issue.body);
+    let changed = std::cell::Cell::new(false);
+    modify(&file, |doc| {
+        let before = doc.render();
+        let title = issue.title.trim();
+        if !title.is_empty() && doc.get("title").as_deref() != Some(title) {
+            doc.set("title", &yaml_str(title));
+        }
+        doc.body = replace_upstream(&doc.body, &section);
+        let synced = doc.nested("external", "synced").map(|s| yaml_str(&s));
+        external_block(doc, issue, synced);
+        let moved = doc.render() != before;
+        if moved {
+            let now = now_iso();
+            external_block(doc, issue, Some(now.clone()));
+            doc.set("updated", &now);
+        }
+        changed.set(moved);
+        Ok(())
+    })?;
+    let (mut marked_done, mut closed_while_live) = (false, false);
+    if issue.closed {
+        let status = load(root, id)?.status;
+        if status != "done" && status != "abandoned" {
+            if run_live(app, root, id) {
+                closed_while_live = true;
+            } else {
+                write_status(root, id, "done")?;
+                marked_done = true;
+            }
+        }
+    }
+    Ok(Pulled { changed: changed.get(), marked_done, closed_while_live })
+}
+
+/// A task's id and title, for those outside this module.
+pub(crate) fn id_and_title(t: &Task) -> (String, String) {
+    (t.id.clone(), t.title.clone())
+}
+
+/// Queue the transition `event` for the task's ticket, when it has one; the
+/// tracker hears of it on the next flush, if the user turned pushing on.
+fn queue_push(root: &Path, task: &Task, event: &str, comment: Option<String>) {
+    if task.provider.is_some() && task.external_ref.is_some() {
+        crate::trackers::enqueue(root, &task.id, event, comment);
+    }
+}
+
+/// What a ticket is told when its task's work is merged: what was done, in
+/// the words of the task's criteria and the agent's notes.
+fn done_comment(root: &Path, task: &Task, run: &Run) -> String {
+    let commit = run_git(root, &["rev-parse", "--short", &run.base], None)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let mut out = format!("Done in Aditor: merged `{}` into `{}`", run.branch, run.base);
+    if !commit.is_empty() {
+        out.push_str(&format!(" ({commit})"));
+    }
+    out.push_str(".\n");
+    if let Some(pr) = &run.pr_url {
+        out.push_str(&format!("Pull request: {pr}\n"));
+    }
+    // The ticket is where this goes: its own link would be noise.
+    let body = pr_body(task);
+    let summary = body.lines().filter(|l| !l.starts_with("Ticket: ")).collect::<Vec<_>>().join("\n");
+    if !summary.trim().is_empty() && summary.trim() != task.title {
+        out.push('\n');
+        out.push_str(summary.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 // -------------------------------------------------------------- commands ---
 
 #[derive(Serialize)]
@@ -1395,6 +1689,11 @@ pub struct Listing {
     queued: Vec<Queued>,
     /// Tasks a planning session is open on.
     planning: Vec<String>,
+    /// Linked tasks' sync with their tickets: pushes waiting, failures,
+    /// warnings, a pull going now. Only tasks with something to say.
+    sync: HashMap<String, crate::trackers::SyncView>,
+    /// A refresh from the trackers is going for the project.
+    refreshing: bool,
 }
 
 fn list(app: &AppHandle, root: &Path) -> Listing {
@@ -1425,7 +1724,8 @@ fn list(app: &AppHandle, root: &Path) -> Listing {
         .filter(|(r, _)| r == root)
         .map(|(_, id)| id.clone())
         .collect();
-    Listing { tasks, live, queued: state.queued(root), planning }
+    let (sync, refreshing) = crate::trackers::sync_view(app, root);
+    Listing { tasks, live, queued: state.queued(root), planning, sync, refreshing }
 }
 
 #[tauri::command]
@@ -1597,6 +1897,7 @@ fn start(app: &AppHandle, root: &Path, id: &str, mode: &str) -> Result<Started, 
     };
     with_runs(root, |store| store.entry(id.to_string()).or_default().push(run))?;
     write_status(root, id, "in_progress")?;
+    queue_push(root, &task, "in_progress", None);
     emit_changed(app, root);
     Ok(Started { worktree: info, session_id: session, task: load(root, id)? })
 }
@@ -1855,6 +2156,8 @@ fn merge(app: &AppHandle, root: &Path, id: &str, session: Option<&str>) -> Resul
         r.ended.get_or_insert_with(now_iso);
     })?;
     write_status(root, id, "done")?;
+    let task = load(root, id).unwrap_or(task);
+    queue_push(root, &task, "done", Some(done_comment(root, &task, &run)));
     emit_changed(app, root);
     Ok(format!("Merged {} into {}.", run.branch, run.base))
 }
@@ -2047,7 +2350,7 @@ fn pr_body(task: &Task) -> String {
 
 /// `https://github.com/owner/repo` for a GitHub remote's URL, in any of the
 /// forms git takes it.
-fn github_repo(url: &str) -> Option<String> {
+pub(crate) fn github_repo(url: &str) -> Option<String> {
     let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
     let path = url
         .strip_prefix("git@github.com:")
@@ -2097,15 +2400,40 @@ fn push(app: &AppHandle, root: &Path, id: &str, session: Option<&str>, pr: bool)
     let _ = update_run(root, id, &run.session, |r| r.pushed = Some(format!("{remote}/{}", r.branch)));
     emit_changed(app, root);
 
+    let out = push_pr(app, root, id, &task, &run, &remote, remote_url.as_deref(), pr)?;
+    // The ticket hears of the first push, and of the pull request once there is one.
+    let new_pr = out.pr_url.is_some() && run.pr_url.is_none();
+    if run.pushed.is_none() || new_pr {
+        let mut comment = format!("Aditor pushed `{}` for review.", run.branch);
+        if let Some(url) = &out.pr_url {
+            comment.push_str(&format!(" Pull request: {url}"));
+        }
+        queue_push(root, &task, "review", Some(comment));
+        emit_changed(app, root);
+    }
+    Ok(out)
+}
+
+/// The pull request half of Approve & push, once the branch is pushed.
+#[allow(clippy::too_many_arguments)]
+fn push_pr(
+    app: &AppHandle,
+    root: &Path,
+    id: &str,
+    task: &Task,
+    run: &Run,
+    remote: &str,
+    remote_url: Option<&str>,
+    pr: bool,
+) -> Result<Pushed, String> {
     let pushed = format!("Pushed {} to {remote}.", run.branch);
     let compare = remote_url
-        .as_deref()
         .and_then(github_repo)
         .map(|repo| format!("{repo}/compare/{}...{}?expand=1", run.base, run.branch));
     if !pr {
-        return Ok(Pushed { message: pushed, pr_url: run.pr_url, compare_url: None });
+        return Ok(Pushed { message: pushed, pr_url: run.pr_url.clone(), compare_url: None });
     }
-    if let Some(url) = run.pr_url {
+    if let Some(url) = run.pr_url.clone() {
         return Ok(Pushed { message: format!("{pushed} The pull request has the new commits."), pr_url: Some(url), compare_url: None });
     }
     if crate::pty::find_program("gh").is_none() {
@@ -2117,7 +2445,7 @@ fn push(app: &AppHandle, root: &Path, id: &str, session: Option<&str>, pr: bool)
     }
     let title = task.title.clone();
     let args = ["pr", "create", "--head", &run.branch, "--base", &run.base, "--title", &title, "--body-file", "-"];
-    match crate::git::run_gh(root, &args, Some(&pr_body(&task))) {
+    match crate::git::run_gh(root, &args, Some(&pr_body(task))) {
         Ok(out) => {
             let url = out.lines().rev().map(str::trim).find(|l| l.starts_with("http")).map(str::to_string);
             if let Some(u) = &url {
@@ -2582,6 +2910,68 @@ mod tests {
         }
         assert_eq!(github_repo("git@gitlab.com:acme/feeds.git"), None);
         assert_eq!(github_repo("https://github.com/acme"), None);
+    }
+
+    fn ticket(body: &str) -> crate::trackers::Issue {
+        crate::trackers::Issue {
+            provider: "linear".into(),
+            reference: "ENG-412".into(),
+            url: "https://linear.app/acme/issue/ENG-412".into(),
+            title: "Retry rate-limited feed fetches".into(),
+            body: body.into(),
+            state: "In Progress".into(),
+            closed: false,
+            updated: None,
+        }
+    }
+
+    #[test]
+    fn upstream_is_replaced_as_a_whole_and_its_headings_kept_inside() {
+        let section = upstream_section("linear", "Feeds fail.\n\n## Steps\n```\n## not a heading\n```\n");
+        assert!(section.starts_with("## Upstream\n<!-- Replaced on every refresh from Linear."));
+        assert!(section.contains("\n#### Steps\n"));
+        assert!(section.contains("\n## not a heading\n"), "fenced code stays as it was");
+
+        let body = format!("{section}\n## Acceptance criteria\n- [ ] Back off\n");
+        let again = replace_upstream(&body, &section);
+        assert_eq!(again, body, "the same ticket changes nothing");
+        let newer = upstream_section("linear", "Feeds fail with 429.");
+        let out = replace_upstream(&body, &newer);
+        assert!(out.contains("Feeds fail with 429.\n\n## Acceptance criteria\n- [ ] Back off\n"));
+        assert!(!out.contains("Steps"));
+        // Deleted by the user: back at the top.
+        let out = replace_upstream("\n## Goal\nx\n", &newer);
+        assert!(out.starts_with("\n## Upstream\n"));
+        assert!(out.ends_with("\n\n## Goal\nx\n"));
+    }
+
+    #[test]
+    fn external_block_replaces_its_lines() {
+        let mut doc = Doc::parse("---\nid: t_1\nexternal:\n  provider: linear\n  ref: ENG-1\nstatus: todo\n---\n");
+        doc.set_block("external", &[("provider", "jira".into()), ("ref", "X-2".into())]);
+        assert_eq!(doc.nested("external", "provider").as_deref(), Some("jira"));
+        assert_eq!(doc.get("status").as_deref(), Some("todo"));
+        assert_eq!(doc.front.len(), 5);
+    }
+
+    #[test]
+    fn a_ticket_becomes_a_task_file_once() {
+        let dir = std::env::temp_dir().join(format!("aditor-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = create_linked(&dir, &ticket("Feeds that return 429 fail.")).unwrap();
+        assert!(t.file.ends_with("linear-ENG-412.md"));
+        assert_eq!(t.provider.as_deref(), Some("linear"));
+        assert_eq!(t.external_ref.as_deref(), Some("ENG-412"));
+        assert_eq!(t.external_state.as_deref(), Some("In Progress"));
+        assert_eq!(t.source, "linear");
+        assert!(t.body.starts_with("## Upstream\n"));
+        assert_eq!(find_linked(&dir, "linear", "eng-412").as_deref(), Some(t.id.as_str()));
+        // A second import is the same task.
+        let again = create_linked(&dir, &ticket("changed")).unwrap();
+        assert_eq!(again.id, t.id);
+        assert_eq!(linked_stem("github", "142"), "gh-142");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

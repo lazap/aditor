@@ -2,7 +2,7 @@
 
 - **Status:** Draft
 - **Created:** 2026-12-02
-- **Updated:** 2026-12-03. Moved the Backlog to the left sidebar, added the task and review tabs, added external-tracker sync, and moved runs to a local store.
+- **Updated:** 2026-12-03. Moved the Backlog to the left sidebar, added the task and review tabs, added external-tracker sync, and moved runs to a local store. v1, v2 and v3 are implemented; §11 notes where v3 departs from this draft.
 - **Working name:** Backlog. The name "Tasks" is already taken by the agent's live checklist (`update_tasks`, `AgentTasks.tsx`), and using it twice would confuse users.
 
 ## 1. Summary
@@ -649,6 +649,48 @@ status was correct at every step without being set by hand.
 - Saved queries and background refresh
 - Linear, then Jira and Plane
 
+**As built** (`src-tauri/src/trackers/`, `src/trackers/api.ts`,
+`TrackerImport.tsx`, `settings/IntegrationsTab.tsx`):
+
+- **Q4 settled without the experiment:** adapters handle the read side too.
+  Import, saved queries and the Backlog's titles must work with no agent
+  session open, and the agent still reads the ticket, as `## Upstream` in
+  its brief. A tracker's MCP server remains an option for agents that want
+  the comments (Q7).
+- **Adapters** are a Rust trait (`Tracker`), one module per provider, in the
+  shape of §10.7 plus `whoami` (the connect check), `get_many` and
+  `updated(refs, since)`. Linear asks for every linked ticket in one GraphQL
+  request; GitHub and Jira poll linked tickets with one search each; Plane
+  reads each project's recently updated issues.
+- **Polling:** focus (at most once a minute per project, across tabs and
+  windows), every N minutes (default 5), and by hand. Automatic polls ask only
+  for what changed since the last one. A manual refresh asks for every ticket,
+  so a deleted one is noticed.
+- **Pushes** are queued in `~/.aditor/projects/<hash>/trackers.json` when a
+  run starts, when Approve & push first pushes (or opens the PR), and on merge
+  (by Approve & merge or detected on refresh). They are sent right away when
+  the tracker is connected and pushing is on, and dropped otherwise, so a later
+  connection never replays old moves. A failed push keeps its error for the
+  row's ⚠, blocks the task's later pushes, and is retried on the next refresh.
+  "Dismiss sync warning" drops it.
+- **Mapping:** GitHub has no workflow states, so its mapping uses actions:
+  `close`, `open`, or `label:<name>`. Moving to a label removes the other mapped
+  labels. The default is `label:in-progress`, nothing on review (the comment
+  links the PR), and `close` on done. Plane has no "In Review" by default, so
+  that one starts empty too. On connect, a default the tracker has no state
+  for is cleared.
+- **Closed upstream** marks *any* linked task done, not only saved-query
+  matches, unless a run is live (then the row warns instead).
+- **`external.synced`** moves only when a pull changed something, so polling
+  doesn't churn the file in git.
+- **Saved queries** are per project in `settings.json` (`trackerQueries`).
+  They belong to the user, not the repo ("assigned to me" means you).
+  Query syntax: GitHub search qualifiers; Linear and Plane take
+  `key:value` filters plus words; Jira takes JQL or words.
+- **Credentials:** the OS keychain via the `keyring` crate (service `Aditor`,
+  account `tracker:<provider>`). GitHub uses `gh auth token` unless a token is
+  saved.
+
 ## 12. Agent support
 
 All of v1 depends on Claude Code: MCP tools, `--session-id`, resume and usage.
@@ -698,12 +740,16 @@ doesn't depend on the agent.
   the folder scannable, or stay put with the status filtering them out?
 - **Q3.** Merge strategy on approve: fast-forward only, merge commit, or squash. Make it a
   per-project setting?
-- **Q4.** Can external MCP servers (Linear, Jira, GitHub) plus a stored URL
-  replace adapters for the *read* side, leaving Aditor to handle only pushes?
+- **Q4.** ~~Can external MCP servers (Linear, Jira, GitHub) plus a stored URL
+  replace adapters for the *read* side, leaving Aditor to handle only pushes?~~
+  No: import, saved queries and refresh need the read side without a session.
+  See §11, v3.
 - **Q5.** Should a task's runs be allowed to start from a base other than the
   current HEAD, for example a chosen branch?
 - **Q6.** Final name: Backlog, Work or Issues.
 - **Q7.** Should ticket comments be pulled into the task (read-only), so that
   review feedback given in the tracker reaches the agent?
 - **Q8.** When the repo is shared and a ticket closes upstream, should every
-  teammate's Aditor mark it done, or only the one that ran it?
+  teammate's Aditor mark it done, or only the one that ran it? *As built:*
+  every teammate whose tracker is connected marks it done. Each makes the
+  same edit to the same file, so the commits don't conflict.

@@ -82,12 +82,24 @@ import {
   openLogWindow,
   openViewerWindow,
   openTemplatesWindow,
+  openSettingsWindow,
   type ViewerMode,
 } from "../window";
 import { loadProjectState, saveProjectState, setWritable } from "../projects";
 import { worktreeCreate, worktreeLabel, type WorktreeInfo } from "../worktree/api";
 import { Backlog } from "./Backlog";
 import { TaskCapture } from "./TaskCapture";
+import { TrackerImport } from "./TrackerImport";
+import {
+  connOf,
+  PROVIDER_LABEL,
+  PROVIDERS,
+  refLabel,
+  trackerDismiss,
+  trackerImport,
+  useTrackerSync,
+  type Provider,
+} from "../trackers/api";
 import { TaskView } from "./TaskView";
 import { TaskReview } from "./TaskReview";
 import type { TaskCard } from "./InsightPanel";
@@ -1523,6 +1535,29 @@ export function ProjectView({
     showToast,
   });
   const needsYou = backlog.tasks.filter((t) => t.status === "needs_you").length;
+
+  // Linked tickets: pulled on focus and on a timer, pushed as Aditor moves them.
+  const [importing, setImporting] = useState<Provider | null>(null);
+  const connectedKey = useSetting((s) => PROVIDERS.filter((p) => s.integrations[p].connected).join(","));
+  const trackers = useMemo(() => (connectedKey ? (connectedKey.split(",") as Provider[]) : []), [connectedKey]);
+  const trackerSync = useTrackerSync({
+    root: taskRoot,
+    linked: backlog.tasks.some((t) => !!t.provider),
+    freshPending: Object.values(backlog.sync).some((v) => v.fresh),
+    showToast,
+  });
+  const startImport = useCallback(
+    (p: Provider) => {
+      if (trackers.includes(p)) {
+        setImporting(p);
+        return;
+      }
+      patch({ settingsTab: "integrations" });
+      void openSettingsWindow().catch(() => {});
+      showToast(`Connect ${PROVIDER_LABEL[p]} in Settings › Integrations first.`);
+    },
+    [trackers, showToast],
+  );
   /** Task id -> the run its review tab shows, when not the latest. */
   const [reviewRuns, setReviewRuns] = useState<Record<string, string>>({});
 
@@ -1701,6 +1736,10 @@ export function ProjectView({
         onOpenSession={(session) => void tasks.openSession(id, session)}
         onDiscard={(session) => void tasks.discard(id, session).catch((e) => showToast(String(e), "error"))}
         onOpenFile={(rel) => openPathRef.current(`${root}/${rel}`, "file")}
+        sync={backlog.sync[id]}
+        onRefreshTicket={
+          t.provider && trackers.includes(t.provider as Provider) ? () => trackerSync.refreshTask(id) : undefined
+        }
       />
     );
   };
@@ -2482,7 +2521,16 @@ export function ProjectView({
                 queued={backlog.queued.map((q) => q.id)}
                 planning={backlog.planning}
                 canStart={!!claude}
+                sync={backlog.sync}
+                refreshing={backlog.refreshing}
+                trackers={trackers}
                 onNew={() => setCapturing(true)}
+                onImport={startImport}
+                onRefresh={trackerSync.refresh}
+                onRefreshTask={trackerSync.refreshTask}
+                onDismissSync={(id) =>
+                  void trackerDismiss(taskRoot, id).catch((e) => showToast(String(e), "error"))
+                }
                 onOpen={(id) => openTaskTab("task", id)}
                 onStart={(id, background) => void tasks.start(id, { background, fresh: false })}
                 onPlan={(id) => {
@@ -2632,6 +2680,22 @@ export function ProjectView({
             } else showToast(`Added “${t.title}” to the backlog.`);
           }}
           onClose={() => setCapturing(false)}
+        />
+      )}
+      {importing && (
+        <TrackerImport
+          root={taskRoot}
+          provider={importing}
+          onImport={async (refs) => {
+            const done = await trackerImport(taskRoot, connOf(importing), refs);
+            const added = done.filter((d) => !d.existed);
+            if (done.length === 1) openTaskTab("task", done[0].id);
+            if (added.length === 1) showToast(`Imported “${added[0].title}”.`);
+            else if (added.length > 1) showToast(`Imported ${added.length} tickets.`);
+            else showToast(`${refLabel(importing, refs[0])} is in the backlog already.`);
+          }}
+          onOpenTask={(id) => openTaskTab("task", id)}
+          onClose={() => setImporting(null)}
         />
       )}
       {dialogs}

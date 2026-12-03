@@ -67,6 +67,11 @@ export interface Task {
   parent: string | null;
   url: string | null;
   externalRef: string | null;
+  /** github | linear | jira | plane, for a task linked to a ticket. */
+  provider: string | null;
+  /** The tracker's own state, as last pulled. */
+  externalState: string | null;
+  synced: string | null;
   /** Absolute path of the task file. */
   file: string;
   body: string;
@@ -81,8 +86,25 @@ export interface Queued {
   queued: string;
 }
 
+/** A linked task's sync with its ticket, when there is something to say. */
+export interface SyncView {
+  /** Transitions waiting to be pushed. */
+  pending: number;
+  /** Some have not been tried yet. */
+  fresh: boolean;
+  /** Why the last push failed. */
+  error: string | null;
+  /** The ticket is gone, or closed upstream while a run is going. */
+  warning: string | null;
+  /** A refresh is pulling it now. */
+  syncing: boolean;
+}
+
 interface Listing {
   tasks: Task[];
+  sync: Record<string, SyncView>;
+  /** A refresh from the trackers is going. */
+  refreshing: boolean;
   /** Task id -> the session running it now. */
   live: Record<string, string>;
   /** Starts waiting for a slot, oldest first. */
@@ -288,6 +310,8 @@ export function useBacklog(root: string | null) {
   const [live, setLive] = useState<Record<string, string>>({});
   const [queued, setQueued] = useState<Queued[]>([]);
   const [planning, setPlanning] = useState<string[]>([]);
+  const [sync, setSync] = useState<Record<string, SyncView>>({});
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [token, setToken] = useState(0);
   const refresh = useCallback(() => setToken((t) => t + 1), []);
@@ -302,6 +326,8 @@ export function useBacklog(root: string | null) {
         setLive(l.live);
         setQueued(l.queued);
         setPlanning(l.planning);
+        setSync(l.sync);
+        setRefreshing(l.refreshing);
         setError(null);
       })
       .catch((e) => !stale && setError(String(e)));
@@ -332,5 +358,5 @@ export function useBacklog(root: string | null) {
   }, [root, refresh]);
 
   const byId = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
-  return { tasks, byId, live, queued, planning, error, refresh, version: token };
+  return { tasks, byId, live, queued, planning, sync, refreshing, error, refresh, version: token };
 }

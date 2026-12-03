@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { patch, settings } from "../settings/store";
+import { patch, settings, useSetting } from "../settings/store";
 import type { SettingsTab } from "../settings/schema";
 import { GeneralTab } from "./settings/GeneralTab";
 import { ThemesTab } from "./settings/ThemesTab";
 import { TemplatesTab } from "./settings/TemplatesTab";
 import { ShortcutsTab } from "./settings/ShortcutsTab";
+import { IntegrationsTab } from "./settings/IntegrationsTab";
 
 interface Props {
   onClose(): void;
@@ -15,6 +16,7 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "themes", label: "Themes" },
   { id: "templates", label: "Prompt templates" },
   { id: "shortcuts", label: "Shortcuts" },
+  { id: "integrations", label: "Integrations" },
 ];
 
 /**
@@ -30,6 +32,9 @@ export function Settings({ onClose }: Props) {
   /** A recording row owns every key, Escape included. */
   const [recording, setRecording] = useState(false);
   const closeRef = useRef<HTMLButtonElement>(null);
+  // Another window can send us to a tab: "Connect Linear in Settings" does.
+  const wanted = useSetting((s) => s.settingsTab);
+  useEffect(() => setTab(wanted), [wanted]);
 
   useEffect(() => closeRef.current?.focus(), []);
 
@@ -75,6 +80,7 @@ export function Settings({ onClose }: Props) {
           {tab === "general" && <GeneralTab onNote={setNote} />}
           {tab === "themes" && <ThemesTab onNote={setNote} />}
           {tab === "templates" && <TemplatesTab onNote={setNote} />}
+          {tab === "integrations" && <IntegrationsTab onNote={setNote} />}
           {tab === "shortcuts" && (
             <ShortcutsTab onNote={setNote} onRecording={setRecording} />
           )}

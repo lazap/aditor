@@ -4940,6 +4940,172 @@ button.cwd:hover {
   display: inline-block;
 }
 
+/* A ticket's badge opens it; ⟳ refreshes from the trackers. */
+button.backlog-badge {
+  appearance: none;
+  border: none;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+button.backlog-badge:hover {
+  color: var(--fg);
+  background: var(--bg-selected);
+}
+
+.backlog-badge.warn {
+  color: var(--st-modified);
+}
+
+.backlog-sync {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.backlog-sync.warn {
+  color: var(--st-modified);
+  cursor: help;
+}
+
+.backlog-sync:not(.warn),
+[data-spinning="true"] {
+  display: inline-block;
+  animation: tracker-spin 1s linear infinite;
+}
+
+@keyframes tracker-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.backlog-refresh {
+  font-size: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .backlog-sync:not(.warn),
+  [data-spinning="true"] {
+    animation: none;
+  }
+}
+
+/* --------------------------------------------------------- tracker import --- */
+
+.tracker-import {
+  width: min(640px, 92vw);
+}
+
+.tracker-hits {
+  margin: 0 16px;
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.tracker-hit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.tracker-hit[data-cursor="true"] {
+  background: var(--bg-hover);
+}
+
+.tracker-hit input {
+  margin: 0;
+  pointer-events: none;
+}
+
+.tracker-hit-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tracker-hit-state {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.tracker-empty {
+  padding: 12px;
+  color: var(--fg-dim);
+  font-size: 12px;
+}
+
+.tracker-foot-hint {
+  flex: 1 1 auto;
+  align-self: center;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+/* ------------------------------------------------- settings: integrations --- */
+
+.integration {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.integration-fields,
+.integration-query {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.integration-input {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  min-width: 160px;
+}
+
+.integration-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.integration-input.grow {
+  flex: 1 1 240px;
+}
+
+select.integration-input {
+  max-width: 320px;
+}
+
+.integration-queries {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.integration-query {
+  align-self: stretch;
+}
+
+.integration-error {
+  margin: 0;
+}
+
 /* ---------------------------------------------------------- task capture --- */
 
 .task-capture {
