@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import { formatChord } from "../shortcuts/keys";
 
+/** What follows the add: nothing, the task's tab, or a planning session. */
+export type Then = "add" | "open" | "plan";
+
 interface Props {
+  /** Claude Code is there to plan with. */
+  canPlan: boolean;
   /** Resolves once the task is written; rejecting keeps the popup up. */
-  onAdd(title: string, detail: string, open: boolean): Promise<void>;
+  onAdd(title: string, detail: string, then: Then): Promise<void>;
   onClose(): void;
 }
 
 /**
  * New task: a title and, if you like, a line or two of detail, written to the
- * backlog as a `todo`. ⏎ adds it, ⌘⏎ adds it and opens it to fill in.
+ * backlog as a `todo`. ⏎ adds it, ⇧⏎ adds it and opens it to fill in by hand,
+ * ⌘⏎ adds it and has Claude Code plan it with you.
  */
-export function TaskCapture({ onAdd, onClose }: Props) {
+export function TaskCapture({ canPlan, onAdd, onClose }: Props) {
   const [title, setTitle] = useState("");
   const [detail, setDetail] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -24,11 +30,11 @@ export function TaskCapture({ onAdd, onClose }: Props) {
     return () => before?.focus?.();
   }, []);
 
-  const submit = async (open: boolean) => {
+  const submit = async (then: Then) => {
     if (!title.trim() || busy) return;
     setBusy(true);
     try {
-      await onAdd(title.trim(), detail, open);
+      await onAdd(title.trim(), detail, then);
       onClose();
     } catch (e) {
       setError(String(e).replace(/^Error:\s*/, ""));
@@ -46,9 +52,10 @@ export function TaskCapture({ onAdd, onClose }: Props) {
     if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
     const inDetail = (e.target as HTMLElement).tagName === "TEXTAREA";
     const mod = e.metaKey || e.ctrlKey;
+    // In the detail, Enter and ⇧Enter are new lines.
     if (inDetail && !mod) return;
     e.preventDefault();
-    void submit(mod);
+    void submit(mod ? (canPlan ? "plan" : "open") : e.shiftKey ? "open" : "add");
   };
 
   return (
@@ -72,11 +79,19 @@ export function TaskCapture({ onAdd, onClose }: Props) {
         />
         {error && <div className="modal-error">{error}</div>}
         <div className="task-capture-foot">
-          <button className="modal-cancel" disabled={!title.trim() || busy} onClick={() => void submit(false)}>
+          <button className="modal-cancel" disabled={!title.trim() || busy} onClick={() => void submit("add")}>
             ⏎ Add
           </button>
-          <button className="modal-primary" disabled={!title.trim() || busy} onClick={() => void submit(true)}>
-            {formatChord("mod+enter")} Add &amp; Open
+          <button className="modal-cancel" disabled={!title.trim() || busy} onClick={() => void submit("open")}>
+            {formatChord("shift+enter")} Add &amp; Open
+          </button>
+          <button
+            className="modal-primary"
+            disabled={!title.trim() || busy || !canPlan}
+            title={canPlan ? "Claude Code explores the code and writes the spec with you" : "Claude Code is not installed"}
+            onClick={() => void submit("plan")}
+          >
+            {formatChord("mod+enter")} Add &amp; Plan
           </button>
         </div>
       </div>

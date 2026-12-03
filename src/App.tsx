@@ -404,6 +404,16 @@ export default function App() {
         return true;
       },
       closeQuietly,
+      runInProject(root, seed) {
+        const open = views.current.get(root);
+        if (tabsRef.current.includes(root) && open) {
+          open.runTask(seed);
+          setActiveTab(root);
+          return;
+        }
+        seeds.current.set(root, seed);
+        void openInTab(root);
+      },
     };
   }, [openInTab, closeQuietly]);
 

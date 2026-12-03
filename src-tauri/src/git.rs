@@ -577,11 +577,20 @@ fn askpass_env() -> Vec<(&'static str, std::ffi::OsString)> {
 /// on something that never comes, would otherwise hold `GIT_GATE` until the
 /// app restarts, and every later git action would queue behind it.
 pub(crate) fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    run_cli("git", root, args, stdin)
+}
+
+/// The GitHub CLI, as `run_git` runs git: the user's own login, no prompts.
+pub(crate) fn run_gh(root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    run_cli("gh", root, args, stdin)
+}
+
+fn run_cli(bin: &str, root: &Path, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
     let mut cmd = if cfg!(windows) {
-        Command::new(crate::pty::find_program("git").unwrap_or_else(|| "git".into()))
+        Command::new(crate::pty::find_program(bin).unwrap_or_else(|| bin.into()))
     } else {
         let mut cmd = Command::new(crate::platform::user_shell());
-        cmd.args(["-l", "-c", "exec git \"$@\"", "git"]);
+        cmd.args(["-l", "-c", &format!("exec {bin} \"$@\""), bin]);
         cmd
     };
     crate::platform::hide_console(&mut cmd)
@@ -591,6 +600,9 @@ pub(crate) fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result
         // There is no terminal for an editor to open in. Merges, reverts and
         // `--continue` take git's prepared message instead of waiting forever.
         .env("GIT_EDITOR", "true")
+        // gh asks nothing without a terminal, and prints no colour codes.
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -600,7 +612,7 @@ pub(crate) fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result
         cmd.env("GIT_SSH_COMMAND", ssh);
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("could not run {bin}: {e}"))?;
     if let Some(input) = stdin {
         // Taken, so it drops (closing the pipe) before we wait.
         let mut pipe = child.stdin.take().expect("stdin was piped");
@@ -609,11 +621,11 @@ pub(crate) fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result
     }
     let (status, stdout, stderr) = wait_bounded(child, GIT_TIMEOUT).map_err(|e| match e {
         Waited::TimedOut => format!(
-            "git {} gave no answer in {} minutes and was stopped.",
+            "{bin} {} gave no answer in {} minutes and was stopped.",
             args.first().unwrap_or(&""),
             GIT_TIMEOUT.as_secs() / 60
         ),
-        Waited::Failed(e) => format!("git did not finish: {e}"),
+        Waited::Failed(e) => format!("{bin} did not finish: {e}"),
     })?;
 
     let stdout = String::from_utf8_lossy(&stdout).trim().to_string();
@@ -626,7 +638,7 @@ pub(crate) fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result
     } else if !stdout.is_empty() {
         stdout
     } else {
-        format!("git {} failed", args.first().unwrap_or(&""))
+        format!("{bin} {} failed", args.first().unwrap_or(&""))
     })
 }
 
@@ -634,7 +646,7 @@ pub(crate) fn run_git(root: &Path, args: &[&str], stdin: Option<&str>) -> Result
 /// slow link; short enough that a hung one does not wedge git for the session.
 const GIT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-enum Waited {
+pub(crate) enum Waited {
     TimedOut,
     Failed(std::io::Error),
 }
@@ -642,7 +654,7 @@ enum Waited {
 /// `wait_with_output`, but killing the child once `timeout` has passed. The
 /// pipes are drained on their own threads meanwhile, so a chatty child cannot
 /// fill one and block before it exits.
-fn wait_bounded(
+pub(crate) fn wait_bounded(
     mut child: std::process::Child,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), Waited> {
@@ -774,7 +786,7 @@ pub async fn git_pull(
 }
 
 /// The remote a branch with no upstream goes to: `origin`, or the only one.
-fn default_remote(repo: &Repository) -> Result<String, String> {
+pub(crate) fn default_remote(repo: &Repository) -> Result<String, String> {
     let remotes: Vec<String> = repo
         .remotes()
         .map_err(|e| e.to_string())?

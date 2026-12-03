@@ -5,6 +5,7 @@ import { highlightBlocks, renderMarkdown } from "./MarkdownViewer";
 import {
   costOf,
   formatCost,
+  settled,
   STATUS_GLYPH,
   STATUS_LABEL,
   type Priority,
@@ -19,15 +20,26 @@ interface Props {
   task: Task;
   /** Its session is running in Aditor now. */
   live: boolean;
+  /** A planning session is open on it. */
+  planning: boolean;
+  /** Its place in the queue of starts waiting for a slot. */
+  queued: number | null;
   canStart: boolean;
+  /** The project's run configurations, for the verify picker. */
+  verifyOptions: string[];
   focusToken: number;
   onCheck(at: number, done: boolean): void;
   onSetStatus(status: TaskStatus): void;
   onSetPriority(priority: Priority): void;
+  onSetVerify(verify: string): void;
   onStart(mode: StartMode): void;
+  onUnqueue(): void;
+  onPlan(): void;
   onEdit(): void;
-  onReview(): void;
-  onOpenSession(): void;
+  /** A run, by its session; none is the latest. */
+  onReview(session?: string): void;
+  onOpenSession(session?: string): void;
+  onDiscard(session: string): void;
   /** A path from Relevant files, relative to the project. */
   onOpenFile(rel: string): void;
 }
@@ -40,6 +52,16 @@ const OUTCOME_LABEL: Record<Run["outcome"], string> = {
   abandoned: "discarded",
 };
 
+/** When a run started, as a short local date. */
+function startedAt(r: Run): string {
+  const d = new Date(r.started);
+  if (Number.isNaN(d.getTime())) return "";
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
 /** How long a run took, or has taken so far. */
 function duration(r: Run): string {
   const from = Date.parse(r.started);
@@ -48,6 +70,13 @@ function duration(r: Run): string {
   const min = Math.max(0, Math.round((to - from) / 60_000));
   return min < 60 ? `${min}m` : `${Math.floor(min / 60)}h ${min % 60}m`;
 }
+
+export const VERIFY_GLYPH: Record<NonNullable<Run["verify"]>["state"], string> = {
+  running: "◌",
+  passed: "✓",
+  failed: "✗",
+  error: "!",
+};
 
 /** A Relevant files entry that names a path, not prose. */
 const PATH = /^[\w.@~-]+(\/[\w.@~-]+)*\/?(:\d+)?$/;
@@ -59,15 +88,22 @@ const PATH = /^[\w.@~-]+(\/[\w.@~-]+)*\/?(:\d+)?$/;
 export function TaskView({
   task,
   live,
+  planning,
+  queued,
   canStart,
+  verifyOptions,
   focusToken,
   onCheck,
   onSetStatus,
   onSetPriority,
+  onSetVerify,
   onStart,
+  onUnqueue,
+  onPlan,
   onEdit,
   onReview,
   onOpenSession,
+  onDiscard,
   onOpenFile,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -197,6 +233,20 @@ export function TaskView({
             </button>
           )}
           {task.source === "agent" && <span className="backlog-badge">filed by agent</span>}
+          <select
+            className="tv-priority"
+            value={task.verify ?? ""}
+            onChange={(e) => onSetVerify(e.target.value)}
+            aria-label="Verify"
+            title="The run configuration that checks the work: the agent runs it, and the review can run it again"
+          >
+            <option value="">no verify</option>
+            {[...new Set([...verifyOptions, ...(task.verify ? [task.verify] : [])])].map((name) => (
+              <option key={name} value={name}>
+                verify: {name}
+              </option>
+            ))}
+          </select>
           {task.criteria.length > 0 && (
             <span className="tv-progress">
               {done}/{task.criteria.length} criteria
@@ -205,16 +255,46 @@ export function TaskView({
           {cost !== null && <span className="tv-progress">{formatCost(cost)}</span>}
           <span className="tv-actions">
             {task.status === "review" && (
-              <button className="modal-primary" onClick={onReview}>
+              <button
+                className="modal-primary"
+                onClick={() => onReview([...task.runs].reverse().find((r) => r.outcome === "review")?.session)}
+              >
                 Review
               </button>
             )}
             {(live || task.status === "in_progress" || task.status === "needs_you") && hasRuns && (
-              <button className="modal-primary" onClick={onOpenSession}>
+              <button
+                className="modal-primary"
+                onClick={() => onOpenSession([...task.runs].reverse().find((r) => r.live)?.session)}
+              >
                 Open session
               </button>
             )}
-            {!live && task.status !== "in_progress" && task.status !== "needs_you" && (
+            {(task.status === "todo" || task.status === "abandoned") && !live && (
+              <button
+                className="modal-cancel"
+                disabled={!canStart || planning}
+                title={
+                  planning
+                    ? "A planning session is open on it"
+                    : "Claude Code explores the code and writes the spec with you"
+                }
+                onClick={onPlan}
+              >
+                {planning ? "Planning…" : "Plan"}
+              </button>
+            )}
+            {queued !== null && (
+              <>
+                <span className="tv-progress" title="It starts when a task run finishes">
+                  Queued #{queued}
+                </span>
+                <button className="modal-cancel" onClick={onUnqueue}>
+                  Unqueue
+                </button>
+              </>
+            )}
+            {queued === null && !live && task.status !== "in_progress" && task.status !== "needs_you" && (
               <span className="tv-split">
                 <button
                   className={task.status === "review" ? "modal-cancel" : "modal-primary"}
@@ -247,24 +327,51 @@ export function TaskView({
         <footer className="tv-runs">
           <div className="tv-runs-head">Runs</div>
           {task.runs.map((r, i) => {
-            const isLatest = i === task.runs.length - 1;
+            const done = settled(r);
             return (
               <div key={r.session} className="tv-run" data-outcome={r.outcome}>
                 <span className="tv-run-n">#{i + 1}</span>
-                <code className="tv-run-branch">{r.branch}</code>
-                <span className="tv-run-outcome">{isLatest && live ? "running" : OUTCOME_LABEL[r.outcome]}</span>
+                <code className="tv-run-branch" title={r.worktree}>
+                  {r.branch}
+                </code>
+                <span className="tv-run-outcome">{OUTCOME_LABEL[r.outcome]}</span>
+                <span className="tv-run-time" title={r.started}>
+                  {startedAt(r)}
+                </span>
                 <span className="tv-run-time">{duration(r)}</span>
-                {r.costUsd !== undefined && <span className="tv-run-time">{formatCost(r.costUsd)}</span>}
-                {isLatest && r.outcome !== "merged" && r.outcome !== "abandoned" && (
-                  <span className="tv-run-actions">
-                    <button className="restart" onClick={onOpenSession}>
-                      {live ? "Open session" : "Resume"}
-                    </button>
-                    <button className="restart" onClick={onReview}>
-                      Review
-                    </button>
+                {r.costUsd !== undefined && (
+                  <span className="tv-run-time" title={r.live ? "So far" : "What the run cost"}>
+                    {formatCost(r.costUsd)}
+                    {r.live && "…"}
                   </span>
                 )}
+                {r.verify && (
+                  <span className="tv-run-verify" data-state={r.verify.state} title={`verify: ${r.verify.name}`}>
+                    {VERIFY_GLYPH[r.verify.state]} {r.verify.name}
+                  </span>
+                )}
+                {r.prUrl && (
+                  <button className="backlog-badge link" onClick={() => void openUrl(r.prUrl!)}>
+                    PR
+                  </button>
+                )}
+                <span className="tv-run-actions">
+                  {(r.live || r.present) && (
+                    <button className="restart" onClick={() => onOpenSession(r.session)}>
+                      {r.live ? "Open session" : "Resume"}
+                    </button>
+                  )}
+                  {r.present && !done && (
+                    <button className="restart" onClick={() => onReview(r.session)}>
+                      Review
+                    </button>
+                  )}
+                  {r.present && !done && !r.live && (
+                    <button className="restart" data-danger onClick={() => onDiscard(r.session)}>
+                      Discard
+                    </button>
+                  )}
+                </span>
               </div>
             );
           })}

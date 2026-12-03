@@ -480,7 +480,8 @@ fn update_task_tool() -> Value {
         "description": "Update the backlog task this session is implementing: tick its \
             acceptance criteria as you meet them, and set its status to needs_you when you \
             are blocked on the user or review when the work is ready. You cannot mark it \
-            done; the user does that when they merge it.",
+            done; the user does that when they merge it. While planning a task, set its \
+            verify configuration here.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -498,6 +499,7 @@ fn update_task_tool() -> Value {
                     },
                 },
                 "status": { "type": "string", "enum": ["in_progress", "needs_you", "review"] },
+                "verify": { "type": "string", "description": "The run configuration (a name list_runs gives) that checks the work; empty to clear it" },
             },
         },
     })

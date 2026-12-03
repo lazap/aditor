@@ -474,7 +474,7 @@ pub struct Task {
     file: String,
     body: String,
     criteria: Vec<Criterion>,
-    runs: Vec<Run>,
+    runs: Vec<RunView>,
 }
 
 impl Task {
@@ -547,8 +547,28 @@ fn load(root: &Path, id: &str) -> Result<Task, String> {
     let file = find(root, id)?;
     let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let mut task = Task::from_doc(&Doc::parse(&text), &file);
-    task.runs = runs_of(root, id);
+    task.runs = view_runs(None, runs_of(root, id));
     Ok(task)
+}
+
+/// `runs` for the frontend: whether each is on disk still, and, given the
+/// app, whether its session is open -- with what a live one has cost so far.
+fn view_runs(app: Option<&AppHandle>, runs: Vec<Run>) -> Vec<RunView> {
+    runs.into_iter()
+        .map(|mut run| {
+            let live = app.is_some_and(|a| a.state::<TaskState>().session_live(&run.session));
+            if live {
+                if let Some(a) = app {
+                    let agents = a.state::<crate::agents::AgentState>();
+                    if let Some(c) = crate::agents::session_cost(&agents, Path::new(&run.worktree), &run.session) {
+                        run.cost_usd = Some(c);
+                    }
+                }
+            }
+            let present = Path::new(&run.worktree).is_dir();
+            RunView { run, live, present }
+        })
+        .collect()
 }
 
 /// One write path for every change to a task file. The file is read, changed
@@ -806,6 +826,50 @@ pub struct Run {
     outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cost_usd: Option<f64>,
+    /// The task's `verify` configuration, run against this run's worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify: Option<Verify>,
+    /// `<remote>/<branch>`, once Approve & push has pushed the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pushed: Option<String>,
+    /// The pull request opened for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pr_url: Option<String>,
+}
+
+/// A verify run's result, as the review tab shows it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Verify {
+    /// The run configuration's name.
+    name: String,
+    /// running | passed | failed | error
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    started: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<String>,
+    /// The worktree's HEAD when it started, so a result from before the
+    /// agent's last commit reads as stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
+    /// The tail of what it printed, escape sequences stripped.
+    #[serde(default)]
+    output: String,
+}
+
+/// A run as the frontend gets it: what the store says, and what only this
+/// moment knows.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RunView {
+    #[serde(flatten)]
+    run: Run,
+    /// Its session is open in Aditor now.
+    live: bool,
+    /// Its worktree is still on disk, so it can be resumed and reviewed.
+    present: bool,
 }
 
 type RunStore = BTreeMap<String, Vec<Run>>;
@@ -863,9 +927,16 @@ fn update_run(root: &Path, id: &str, session: &str, f: impl FnOnce(&mut Run)) ->
     })
 }
 
-/// The run a review, a merge or a discard acts on: the latest.
-fn latest_run(root: &Path, id: &str) -> Result<Run, String> {
-    runs_of(root, id).pop().ok_or_else(|| "This task has not been started.".to_string())
+/// The run a review, a merge or a discard acts on: `session`'s, else the latest.
+fn run_for(root: &Path, id: &str, session: Option<&str>) -> Result<Run, String> {
+    let mut runs = runs_of(root, id);
+    match session.filter(|s| !s.is_empty()) {
+        Some(s) => runs
+            .into_iter()
+            .find(|r| r.session == s)
+            .ok_or_else(|| "That run is no longer recorded on this machine.".to_string()),
+        None => runs.pop().ok_or_else(|| "This task has not been started.".to_string()),
+    }
 }
 
 /// Commits on `branch` since `base_commit`, and whether the worktree holds
@@ -908,12 +979,32 @@ struct Link {
     busy_seen: bool,
 }
 
+/// A start waiting for a slot: the project already has as many task runs
+/// going as the user allows at once.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Queued {
+    id: String,
+    /// How to treat a branch left from an earlier run, as the user said.
+    mode: String,
+    queued: String,
+}
+
 #[derive(Default)]
 pub struct TaskState {
     /// PTY id -> the task its session works on.
     links: Mutex<HashMap<String, Link>>,
     /// Sessions `task_start` recorded that have not spawned yet.
     starting: Mutex<HashMap<String, Instant>>,
+    /// PTY id -> the project and task a planning session writes the spec of.
+    /// Not a run: the task's status does not follow it.
+    plans: Mutex<HashMap<String, (PathBuf, String)>>,
+    /// Project root -> starts waiting for a slot, oldest first. Kept in memory
+    /// only: a queue is for this sitting, not for the next launch.
+    queue: Mutex<HashMap<PathBuf, Vec<Queued>>>,
+    /// Session -> the process of its verify configuration running now, once
+    /// it has one.
+    verifying: Mutex<HashMap<String, Option<u32>>>,
 }
 
 impl TaskState {
@@ -921,13 +1012,26 @@ impl TaskState {
         self.links.lock().unwrap().get(pty).cloned()
     }
 
-    fn pty_for(&self, root: &Path, task: &str) -> Option<(String, Link)> {
+    /// The PTY running `session`.
+    fn pty_of(&self, session: &str) -> Option<(String, Link)> {
         self.links
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, l)| l.root == root && l.task == task)
+            .find(|(_, l)| l.session == session)
             .map(|(p, l)| (p.clone(), l.clone()))
+    }
+
+    fn queued(&self, root: &Path) -> Vec<Queued> {
+        self.queue.lock().unwrap().get(root).cloned().unwrap_or_default()
+    }
+
+    fn unqueue(&self, root: &Path, id: &str) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let Some(list) = queue.get_mut(root) else { return false };
+        let before = list.len();
+        list.retain(|q| q.id != id);
+        before != list.len()
     }
 
     fn session_live(&self, session: &str) -> bool {
@@ -988,6 +1092,9 @@ fn task_root(ws: &Workspace, root: &str) -> Result<PathBuf, String> {
 pub struct TaskRef {
     root: String,
     id: String,
+    /// A planning session, writing the task's spec rather than implementing it.
+    #[serde(default)]
+    plan: bool,
 }
 
 /// Link PTY `pty`, just spawned in `cwd` for `task` with Claude Code session
@@ -995,6 +1102,12 @@ pub struct TaskRef {
 /// sent back with feedback -- rather than reopened to look at.
 pub(crate) fn link(app: &AppHandle, ws: &Workspace, pty: &str, task: &TaskRef, session: &str, cwd: &Path, work: bool) -> Result<(), String> {
     let root = task_root(ws, &task.root)?;
+    let state = app.state::<TaskState>();
+    if task.plan {
+        state.plans.lock().unwrap().insert(pty.to_string(), (root.clone(), task.id.clone()));
+        emit_changed(app, &root);
+        return Ok(());
+    }
     let link = Link {
         root,
         task: task.id.clone(),
@@ -1002,7 +1115,6 @@ pub(crate) fn link(app: &AppHandle, ws: &Workspace, pty: &str, task: &TaskRef, s
         worktree: cwd.to_path_buf(),
         busy_seen: false,
     };
-    let state = app.state::<TaskState>();
     state.links.lock().unwrap().insert(pty.to_string(), link.clone());
     state.starting.lock().unwrap().remove(session);
     // File work off the UI thread, where `pty_spawn` runs.
@@ -1059,6 +1171,10 @@ pub(crate) fn on_review(app: &AppHandle, pty: &str, decision: Option<&str>) {
 /// all sends the task back to the backlog.
 pub(crate) fn on_exit(app: &AppHandle, pty: &str) {
     let state = app.state::<TaskState>();
+    if let Some((root, _)) = state.plans.lock().unwrap().remove(pty) {
+        emit_changed(app, &root);
+        return;
+    }
     let Some(link) = state.links.lock().unwrap().remove(pty) else { return };
     // A restart spawns the session again before the old PTY's exit lands:
     // the run goes on in the new one.
@@ -1071,6 +1187,15 @@ pub(crate) fn on_exit(app: &AppHandle, pty: &str) {
 
 /// A run whose session is gone: record its end, and decide what it left.
 fn settle(app: &AppHandle, root: &Path, task: &str, session: &str, cost: Option<f64>) {
+    // A run settled after the fact -- the app quit with it going -- still has
+    // its transcript to count from.
+    let cost = cost.or_else(|| {
+        let run = runs_of(root, task).into_iter().find(|r| r.session == session)?;
+        if run.cost_usd.is_some() {
+            return None;
+        }
+        crate::agents::session_cost(&app.state::<crate::agents::AgentState>(), Path::new(&run.worktree), session)
+    });
     let mut status = None;
     let _ = update_run(root, task, session, |r| {
         if r.ended.is_none() {
@@ -1103,6 +1228,17 @@ fn reconcile(app: &AppHandle, root: &Path) {
     let repo = Repository::open(root).ok();
     for (task, runs) in &store {
         for run in runs {
+            // A verify the app was closed in the middle of.
+            if run.verify.as_ref().is_some_and(|v| v.state == "running")
+                && !state.verifying.lock().unwrap().contains_key(&run.session)
+            {
+                let _ = update_run(root, task, &run.session, |r| {
+                    if let Some(v) = r.verify.as_mut() {
+                        v.state = "error".into();
+                        v.output = "Interrupted: Aditor closed while it ran.".into();
+                    }
+                });
+            }
             let live = state.session_live(&run.session);
             if !live && (run.outcome == "running" || run.outcome == "needs_you") {
                 settle(app, root, task, &run.session, None);
@@ -1120,8 +1256,13 @@ fn reconcile(app: &AppHandle, root: &Path) {
 // ------------------------------------------------------- agent requests ---
 
 /// The task the agent in `pty` works on, if it is a task run.
+/// A planning session's task counts too: its tools act on the task it plans.
 pub(crate) fn linked(app: &AppHandle, pty: &str) -> Option<(PathBuf, String)> {
-    app.state::<TaskState>().link_of(pty).map(|l| (l.root, l.task))
+    let state = app.state::<TaskState>();
+    state
+        .link_of(pty)
+        .map(|l| (l.root, l.task))
+        .or_else(|| state.plans.lock().unwrap().get(pty).cloned())
 }
 
 /// Task `id` as its file reads, for `get_task`.
@@ -1150,7 +1291,17 @@ pub(crate) fn agent_update(app: &AppHandle, pty: &str, root: &Path, id: &str, ar
     if ticked > 0 {
         said.push(format!("updated {ticked} criteria"));
     }
+    if let Some(verify) = args["verify"].as_str() {
+        update_in(root, id, &Patch { verify: Some(verify.to_string()), ..Patch::default() })?;
+        said.push(match verify.trim() {
+            "" => "cleared its verify configuration".to_string(),
+            v => format!("its verify configuration is now \"{v}\""),
+        });
+    }
     if let Some(status) = args["status"].as_str() {
+        if app.state::<TaskState>().plans.lock().unwrap().contains_key(pty) {
+            return Err("You are planning this task, not implementing it: leave its status as it is.".into());
+        }
         match status {
             "needs_you" | "review" | "in_progress" => {}
             "done" => return Err("Only the user can mark a task done. Call request_review instead.".into()),
@@ -1240,6 +1391,10 @@ pub struct Listing {
     tasks: Vec<Task>,
     /// Sessions of this project's tasks running now, by task id.
     live: HashMap<String, String>,
+    /// Starts waiting for a slot, oldest first.
+    queued: Vec<Queued>,
+    /// Tasks a planning session is open on.
+    planning: Vec<String>,
 }
 
 fn list(app: &AppHandle, root: &Path) -> Listing {
@@ -1249,12 +1404,12 @@ fn list(app: &AppHandle, root: &Path) -> Listing {
         .iter()
         .map(|(p, d)| {
             let mut t = Task::from_doc(d, p);
-            t.runs = store.get(&t.id).cloned().unwrap_or_default();
+            t.runs = view_runs(Some(app), store.get(&t.id).cloned().unwrap_or_default());
             t
         })
         .collect();
-    let live = app
-        .state::<TaskState>()
+    let state = app.state::<TaskState>();
+    let live = state
         .links
         .lock()
         .unwrap()
@@ -1262,7 +1417,15 @@ fn list(app: &AppHandle, root: &Path) -> Listing {
         .filter(|l| l.root == root)
         .map(|l| (l.task.clone(), l.session.clone()))
         .collect();
-    Listing { tasks, live }
+    let planning = state
+        .plans
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|(r, _)| r == root)
+        .map(|(_, id)| id.clone())
+        .collect();
+    Listing { tasks, live, queued: state.queued(root), planning }
 }
 
 #[tauri::command]
@@ -1331,27 +1494,67 @@ fn branch_exists(repo: &Repository, name: &str) -> bool {
     repo.find_branch(name, BranchType::Local).is_ok()
 }
 
-fn start(app: &AppHandle, root: &Path, id: &str, mode: &str) -> Result<Started, String> {
-    let task = load(root, id)?;
-    let repo = Repository::open(root).map_err(|_| "This project is not a git repository.".to_string())?;
-    let head = repo.head().map_err(|_| "The repository needs a commit before a task can start.".to_string())?;
-    if !head.is_branch() {
-        return Err("Check out a branch first: a task's work is merged back into it.".into());
-    }
-    let base = head.shorthand().map_err(|e| e.to_string())?.to_string();
-    let base_commit = head.target().map(|o| o.to_string());
+/// `task/<name>`: the branch a task's first run works on.
+fn branch_of(task: &Task) -> String {
     let stem = Path::new(&task.file)
         .file_stem()
         .map(|s| slug(&s.to_string_lossy()))
         .unwrap_or_else(|| slug(&task.title));
-    let name = format!("task/{stem}");
+    format!("task/{stem}")
+}
+
+/// The project's checkout, as a task's run starts from it.
+fn start_head(root: &Path) -> Result<Repository, String> {
+    let repo = Repository::open(root).map_err(|_| "This project is not a git repository.".to_string())?;
+    let ok = {
+        let head = repo.head().map_err(|_| "The repository needs a commit before a task can start.".to_string())?;
+        head.is_branch()
+    };
+    if !ok {
+        return Err("Check out a branch first: a task's work is merged back into it.".into());
+    }
+    Ok(repo)
+}
+
+/// What would stop task `id` starting, checked before it is queued: a start
+/// that waits for a slot must not come back with a question later.
+fn preflight(root: &Path, id: &str, mode: &str) -> Result<(), String> {
+    let task = load(root, id)?;
+    let repo = start_head(root)?;
+    let name = branch_of(&task);
+    if branch_exists(&repo, &name) && mode != "reuse" && mode != "fresh" {
+        return Err(format!("{BRANCH_EXISTS}{name}"));
+    }
+    Ok(())
+}
+
+/// Task runs of `root` going now: an agent at work or waiting on the user.
+/// One gone to review has finished its turn and frees its slot.
+fn live_runs(app: &AppHandle, root: &Path) -> usize {
+    let state = app.state::<TaskState>();
+    let store = store_path(root).map(|p| read_store(&p)).unwrap_or_default();
+    store
+        .values()
+        .flatten()
+        .filter(|r| (r.outcome == "running" || r.outcome == "needs_you") && state.session_live(&r.session))
+        .count()
+}
+
+fn start(app: &AppHandle, root: &Path, id: &str, mode: &str) -> Result<Started, String> {
+    let task = load(root, id)?;
+    let repo = start_head(root)?;
+    let head = repo.head().map_err(|e| e.to_string())?;
+    let base = head.shorthand().map_err(|e| e.to_string())?.to_string();
+    let base_commit = head.target().map(|o| o.to_string());
+    drop(head);
+    let name = branch_of(&task);
     let dir = worktree::worktrees_dir()?;
 
     let (info, base_commit) = if branch_exists(&repo, &name) {
         match mode {
             "reuse" => {
                 // The worktree an earlier run left, if it is still there.
-                let earlier = task.runs.iter().rev().find(|r| r.branch == name);
+                let earlier = task.runs.iter().rev().map(|v| &v.run).find(|r| r.branch == name);
                 let open = earlier
                     .and_then(|r| worktree::info(Path::new(&r.worktree), &dir))
                     .filter(|w| w.branch.as_deref() == Some(name.as_str()));
@@ -1388,6 +1591,9 @@ fn start(app: &AppHandle, root: &Path, id: &str, mode: &str) -> Result<Started, 
         ended: None,
         outcome: "running".into(),
         cost_usd: None,
+        verify: None,
+        pushed: None,
+        pr_url: None,
     };
     with_runs(root, |store| store.entry(id.to_string()).or_default().push(run))?;
     write_status(root, id, "in_progress")?;
@@ -1395,10 +1601,42 @@ fn start(app: &AppHandle, root: &Path, id: &str, mode: &str) -> Result<Started, 
     Ok(Started { worktree: info, session_id: session, task: load(root, id)? })
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartOutcome {
+    started: Option<Started>,
+    /// Its place in the queue, from 1, when it waits for a slot instead.
+    queued: Option<usize>,
+}
+
+/// Start task `id` now, or queue it when `limit` runs are going already
+/// (0 is no limit).
+fn admit(app: &AppHandle, root: &Path, id: &str, mode: &str, limit: usize) -> Result<StartOutcome, String> {
+    preflight(root, id, mode)?;
+    let state = app.state::<TaskState>();
+    if limit > 0 && live_runs(app, root) >= limit {
+        let at = {
+            let mut queue = state.queue.lock().unwrap();
+            let list = queue.entry(root.to_path_buf()).or_default();
+            match list.iter().position(|q| q.id == id) {
+                Some(at) => at + 1,
+                None => {
+                    list.push(Queued { id: id.to_string(), mode: mode.to_string(), queued: now_iso() });
+                    list.len()
+                }
+            }
+        };
+        emit_changed(app, root);
+        return Ok(StartOutcome { started: None, queued: Some(at) });
+    }
+    state.unqueue(root, id);
+    Ok(StartOutcome { started: Some(start(app, root, id, mode)?), queued: None })
+}
+
 /// Make a worktree and branch for task `id` and record a run with a fresh
 /// session id; the frontend spawns the session in it. `mode` is "auto", or
 /// "reuse" / "fresh" once the user has said what to do with a branch left from
-/// an earlier run.
+/// an earlier run. With `limit` runs going already, it is queued instead.
 #[tauri::command]
 pub async fn task_start(
     app: AppHandle,
@@ -1406,9 +1644,58 @@ pub async fn task_start(
     root: String,
     id: String,
     mode: String,
-) -> Result<Started, String> {
+    limit: usize,
+) -> Result<StartOutcome, String> {
     let root = task_root(&ws, &root)?;
-    crate::git::off_thread(move || start(&app, &root, &id, &mode)).await
+    crate::git::off_thread(move || admit(&app, &root, &id, &mode, limit)).await
+}
+
+/// The queue's next start, if a slot is free: what the frontend spawns.
+/// Every window showing the project may ask; git's gate lets one through per
+/// slot.
+fn start_next(app: &AppHandle, root: &Path, limit: usize) -> Result<Option<Started>, String> {
+    if limit > 0 && live_runs(app, root) >= limit {
+        return Ok(None);
+    }
+    let state = app.state::<TaskState>();
+    let next = {
+        let mut queue = state.queue.lock().unwrap();
+        match queue.get_mut(root) {
+            Some(list) if !list.is_empty() => Some(list.remove(0)),
+            _ => None,
+        }
+    };
+    let Some(q) = next else { return Ok(None) };
+    let started = match start(app, root, &q.id, &q.mode) {
+        // A branch made since it was queued: never take over its work.
+        Err(e) if e.starts_with(BRANCH_EXISTS) => start(app, root, &q.id, "fresh"),
+        other => other,
+    };
+    if started.is_err() {
+        emit_changed(app, root);
+    }
+    started.map(Some).map_err(|e| format!("A queued task could not start: {e}"))
+}
+
+#[tauri::command]
+pub async fn task_start_next(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    limit: usize,
+) -> Result<Option<Started>, String> {
+    let root = task_root(&ws, &root)?;
+    crate::git::off_thread(move || start_next(&app, &root, limit)).await
+}
+
+/// Take task `id` out of the queue without starting it.
+#[tauri::command]
+pub async fn task_unqueue(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String) -> Result<(), String> {
+    let root = task_root(&ws, &root)?;
+    if app.state::<TaskState>().unqueue(&root, &id) {
+        emit_changed(&app, &root);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1434,10 +1721,12 @@ pub struct Review {
     truncated: bool,
     /// The run's session is open in Aditor now.
     live: bool,
+    /// The worktree's HEAD now, to tell a verify result from an older state.
+    head: Option<String>,
 }
 
-fn review(app: &AppHandle, root: &Path, id: &str) -> Result<Review, String> {
-    let run = latest_run(root, id)?;
+fn review(app: &AppHandle, root: &Path, id: &str, session: Option<&str>) -> Result<Review, String> {
+    let run = run_for(root, id, session)?;
     let wt = Path::new(&run.worktree);
     if !wt.is_dir() {
         return Err(format!("The run's worktree is gone: {}", run.worktree));
@@ -1502,19 +1791,46 @@ fn review(app: &AppHandle, root: &Path, id: &str) -> Result<Review, String> {
         });
     }
     let live = app.state::<TaskState>().session_live(&run.session);
-    Ok(Review { run, files, commits, uncommitted, truncated: total > MAX_REVIEW_FILES, live })
+    let head = head.map(|h| h.to_string());
+    Ok(Review { run, files, commits, uncommitted, truncated: total > MAX_REVIEW_FILES, live, head })
 }
 
-/// The latest run's work against the branch it started from, for the review tab.
+/// A run's work against the branch it started from, for the review tab:
+/// `session`'s run, else the latest.
 #[tauri::command]
-pub async fn task_review(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String) -> Result<Review, String> {
+pub async fn task_review(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    session: Option<String>,
+) -> Result<Review, String> {
     let root = task_root(&ws, &root)?;
-    crate::fs::off_thread(move || review(&app, &root, &id)).await
+    crate::fs::off_thread(move || review(&app, &root, &id, session.as_deref())).await
 }
 
-fn merge(app: &AppHandle, root: &Path, id: &str) -> Result<String, String> {
+/// Commit whatever the agent left uncommitted in `wt`: it is part of the work.
+fn commit_leftovers(wt: &Path, title: &str) -> Result<(), String> {
+    if !wt.is_dir() {
+        return Ok(());
+    }
+    let dirty = !run_git(wt, &["status", "--porcelain"], None)?.trim().is_empty();
+    if dirty {
+        run_git(wt, &["add", "-A"], None)?;
+        run_git(wt, &["commit", "-q", "-m", title], None)?;
+    }
+    Ok(())
+}
+
+/// Commits `run`'s branch has that its base does not.
+fn ahead_of_base(root: &Path, run: &Run) -> Result<usize, String> {
+    let n = run_git(root, &["rev-list", "--count", &format!("{}..{}", run.base, run.branch)], None)?;
+    Ok(n.trim().parse().unwrap_or(0))
+}
+
+fn merge(app: &AppHandle, root: &Path, id: &str, session: Option<&str>) -> Result<String, String> {
     let task = load(root, id)?;
-    let run = latest_run(root, id)?;
+    let run = run_for(root, id, session)?;
     let repo = Repository::open(root).map_err(|e| e.to_string())?;
     let current = repo
         .head()
@@ -1529,17 +1845,8 @@ fn merge(app: &AppHandle, root: &Path, id: &str) -> Result<String, String> {
             run.base
         ));
     }
-    let wt = Path::new(&run.worktree);
-    if wt.is_dir() {
-        // Whatever the agent left uncommitted is part of the work.
-        let dirty = !run_git(wt, &["status", "--porcelain"], None)?.trim().is_empty();
-        if dirty {
-            run_git(wt, &["add", "-A"], None)?;
-            run_git(wt, &["commit", "-q", "-m", &task.title], None)?;
-        }
-    }
-    let ahead = run_git(root, &["rev-list", "--count", &format!("{}..{}", run.base, run.branch)], None)?;
-    if ahead.trim() == "0" {
+    commit_leftovers(Path::new(&run.worktree), &task.title)?;
+    if ahead_of_base(root, &run)? == 0 {
         return Err("The branch has nothing to merge. Discard the run instead.".into());
     }
     run_git(root, &["merge", "--no-edit", &run.branch], None)?;
@@ -1556,15 +1863,21 @@ fn merge(app: &AppHandle, root: &Path, id: &str) -> Result<String, String> {
 /// into the base, and mark the task done. The worktree goes afterwards, with
 /// `task_cleanup`, once the frontend has closed the tab on it.
 #[tauri::command]
-pub async fn task_merge(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String) -> Result<String, String> {
+pub async fn task_merge(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    session: Option<String>,
+) -> Result<String, String> {
     let root = task_root(&ws, &root)?;
-    crate::git::off_thread(move || merge(&app, &root, &id)).await
+    crate::git::off_thread(move || merge(&app, &root, &id, session.as_deref())).await
 }
 
-/// Remove the latest run's worktree and branch. `force` is Discard: the work
-/// goes with them, which the user confirmed. Without it, git's refusals stand.
-fn cleanup(app: &AppHandle, root: &Path, id: &str, force: bool) -> Result<String, String> {
-    let run = latest_run(root, id)?;
+/// Remove a run's worktree and branch. `force` is Discard: the work goes with
+/// them, which the user confirmed. Without it, git's refusals stand.
+fn cleanup(app: &AppHandle, root: &Path, id: &str, session: Option<&str>, force: bool) -> Result<String, String> {
+    let run = run_for(root, id, session)?;
     let dir = worktree::worktrees_dir()?;
     let wt = Path::new(&run.worktree);
     let mut said = Vec::new();
@@ -1596,7 +1909,22 @@ fn cleanup(app: &AppHandle, root: &Path, id: &str, force: bool) -> Result<String
             r.outcome = "abandoned".into();
             r.ended.get_or_insert_with(now_iso);
         })?;
-        write_status(root, id, "todo")?;
+        // Another run of the task may still be going, or waiting for review.
+        let others = runs_of(root, id)
+            .into_iter()
+            .filter(|r| r.session != run.session)
+            .map(|r| r.outcome)
+            .collect::<Vec<_>>();
+        let status = if others.iter().any(|o| o == "running") {
+            "in_progress"
+        } else if others.iter().any(|o| o == "needs_you") {
+            "needs_you"
+        } else if others.iter().any(|o| o == "review") {
+            "review"
+        } else {
+            "todo"
+        };
+        write_status(root, id, status)?;
     }
     emit_changed(app, root);
     Ok(said.join(" "))
@@ -1608,10 +1936,11 @@ pub async fn task_cleanup(
     ws: State<'_, Workspace>,
     root: String,
     id: String,
+    session: Option<String>,
     discard: bool,
 ) -> Result<String, String> {
     let root = task_root(&ws, &root)?;
-    crate::git::off_thread(move || cleanup(&app, &root, &id, discard)).await
+    crate::git::off_thread(move || cleanup(&app, &root, &id, session.as_deref(), discard)).await
 }
 
 /// Send back: the feedback goes to the run's session. A review it is waiting
@@ -1624,12 +1953,14 @@ pub async fn task_send_back(
     ws: State<'_, Workspace>,
     root: String,
     id: String,
+    session: Option<String>,
     feedback: String,
 ) -> Result<String, String> {
     let root = task_root(&ws, &root)?;
     crate::fs::off_thread(move || {
         let state = app.state::<TaskState>();
-        let Some((pty, link)) = state.pty_for(&root, &id) else {
+        let run = run_for(&root, &id, session.as_deref())?;
+        let Some((pty, link)) = state.pty_of(&run.session) else {
             return Ok("exited".to_string());
         };
         let mcp = app.state::<crate::mcp::McpServer>();
@@ -1648,6 +1979,401 @@ pub async fn task_send_back(
         Ok(how.to_string())
     })
     .await
+}
+
+// ------------------------------------------------------- push and PR ---
+
+/// A markdown section's text without its heading -- `## Notes` for "notes" --
+/// with the template's HTML comments left out.
+fn section_text(body: &str, title: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut level = None;
+    let mut fence = false;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+        }
+        if !fence {
+            if let Some((n, text)) = heading(line) {
+                match level {
+                    Some(l) if n <= l => break,
+                    None if text.trim().to_lowercase().starts_with(title) => {
+                        level = Some(n);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if level.is_some() && !(line.trim_start().starts_with("<!--") && line.trim_end().ends_with("-->")) {
+            out.push(line);
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// A pull request's description: the task's goal, its criteria as they stand,
+/// the agent's notes, and the ticket it came from.
+fn pr_body(task: &Task) -> String {
+    let mut out = String::new();
+    let goal = section_text(&task.body, "goal");
+    if !goal.is_empty() {
+        out.push_str(&goal);
+        out.push_str("\n\n");
+    }
+    if !task.criteria.is_empty() {
+        out.push_str("## Acceptance criteria\n\n");
+        for c in &task.criteria {
+            out.push_str(&format!("- [{}] {}\n", if c.done { "x" } else { " " }, c.text));
+        }
+        out.push('\n');
+    }
+    let notes = section_text(&task.body, "notes");
+    if !notes.is_empty() {
+        out.push_str("## Notes\n\n");
+        out.push_str(&notes);
+        out.push_str("\n\n");
+    }
+    if let Some(url) = &task.url {
+        out.push_str(&format!("Ticket: {url}\n"));
+    }
+    let out = out.trim_end().to_string();
+    if out.is_empty() {
+        task.title.clone()
+    } else {
+        out + "\n"
+    }
+}
+
+/// `https://github.com/owner/repo` for a GitHub remote's URL, in any of the
+/// forms git takes it.
+fn github_repo(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let path = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("http://github.com/"))
+        .or_else(|| url.split_once("@github.com/").map(|(_, p)| p))?;
+    let mut parts = path.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    (!owner.is_empty() && !repo.is_empty() && parts.next().is_none()).then(|| format!("https://github.com/{owner}/{repo}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pushed {
+    message: String,
+    pr_url: Option<String>,
+    /// Where to open a pull request by hand, when Aditor could not.
+    compare_url: Option<String>,
+}
+
+/// Approve & push: commit what the run left, push its branch, and open a pull
+/// request for it when `pr` -- or say why not, the push standing either way.
+fn push(app: &AppHandle, root: &Path, id: &str, session: Option<&str>, pr: bool) -> Result<Pushed, String> {
+    let task = load(root, id)?;
+    let run = run_for(root, id, session)?;
+    commit_leftovers(Path::new(&run.worktree), &task.title)?;
+    if ahead_of_base(root, &run)? == 0 {
+        return Err("The branch has no commits to push yet.".into());
+    }
+    let (remote, remote_url) = {
+        let repo = Repository::open(root).map_err(|e| e.to_string())?;
+        let configured = repo
+            .config()
+            .ok()
+            .and_then(|c| c.get_string(&format!("branch.{}.remote", run.branch)).ok())
+            .filter(|r| r != ".");
+        let remote = match configured {
+            Some(r) => r,
+            None => crate::git::default_remote(&repo)?,
+        };
+        let url = repo.find_remote(&remote).ok().and_then(|r| r.url().ok().map(str::to_string));
+        (remote, url)
+    };
+    let spec = format!("{0}:{0}", run.branch);
+    run_git(root, &["push", "-u", &remote, &spec], None)?;
+    let _ = update_run(root, id, &run.session, |r| r.pushed = Some(format!("{remote}/{}", r.branch)));
+    emit_changed(app, root);
+
+    let pushed = format!("Pushed {} to {remote}.", run.branch);
+    let compare = remote_url
+        .as_deref()
+        .and_then(github_repo)
+        .map(|repo| format!("{repo}/compare/{}...{}?expand=1", run.base, run.branch));
+    if !pr {
+        return Ok(Pushed { message: pushed, pr_url: run.pr_url, compare_url: None });
+    }
+    if let Some(url) = run.pr_url {
+        return Ok(Pushed { message: format!("{pushed} The pull request has the new commits."), pr_url: Some(url), compare_url: None });
+    }
+    if crate::pty::find_program("gh").is_none() {
+        return Ok(Pushed {
+            message: format!("{pushed} Install the GitHub CLI (gh) to open pull requests from Aditor."),
+            pr_url: None,
+            compare_url: compare,
+        });
+    }
+    let title = task.title.clone();
+    let args = ["pr", "create", "--head", &run.branch, "--base", &run.base, "--title", &title, "--body-file", "-"];
+    match crate::git::run_gh(root, &args, Some(&pr_body(&task))) {
+        Ok(out) => {
+            let url = out.lines().rev().map(str::trim).find(|l| l.starts_with("http")).map(str::to_string);
+            if let Some(u) = &url {
+                let _ = update_run(root, id, &run.session, |r| r.pr_url = Some(u.clone()));
+                emit_changed(app, root);
+            }
+            Ok(Pushed { message: format!("{pushed} Opened a pull request."), pr_url: url, compare_url: None })
+        }
+        Err(e) => Ok(Pushed {
+            message: format!("{pushed} No pull request was opened: {e}"),
+            pr_url: None,
+            compare_url: compare,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn task_push(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    session: Option<String>,
+    pr: bool,
+) -> Result<Pushed, String> {
+    let root = task_root(&ws, &root)?;
+    crate::git::off_thread(move || push(&app, &root, &id, session.as_deref(), pr)).await
+}
+
+// ---------------------------------------------------------------- verify ---
+
+/// One configuration of a verify chain -- its before-launch steps, then
+/// itself -- as the frontend has turned it into a shell line.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyStep {
+    name: String,
+    script: String,
+    /// Relative to the worktree.
+    cwd: String,
+    #[serde(default)]
+    env: HashMap<String, String>,
+}
+
+/// A test suite may be slow; one that hangs is stopped.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// What a verify keeps of its output: enough to see why it failed.
+const VERIFY_LINES: usize = 150;
+/// What is read of it at most, the newest kept.
+const VERIFY_BYTES: usize = 512 * 1024;
+
+/// `cwd` from a configuration, inside `wt` and nowhere else.
+fn inside(wt: &Path, cwd: &str) -> Result<PathBuf, String> {
+    let rel = Path::new(cwd);
+    if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return Err(format!("{cwd} is not a folder inside the project."));
+    }
+    Ok(wt.join(rel))
+}
+
+/// Run `script` in the user's shell in `cwd`, stdout and stderr together.
+/// Answers its exit code (None when killed) and what it printed.
+fn run_script(app: &AppHandle, session: &str, cwd: &Path, step: &VerifyStep) -> Result<(Option<i32>, String), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut batch = None;
+    let mut cmd = if cfg!(windows) {
+        let file = std::env::temp_dir().join(format!("aditor-verify-{}-{}.cmd", std::process::id(), random_base36(8)));
+        std::fs::write(&file, format!("@echo off\r\n{}\r\n", step.script))
+            .map_err(|e| format!("could not write {}: {e}", file.display()))?;
+        let mut cmd = Command::new(crate::platform::user_shell());
+        cmd.arg("/d").arg("/c").arg(&file);
+        batch = Some(file);
+        cmd
+    } else {
+        let mut cmd = Command::new(crate::platform::user_shell());
+        cmd.args(["-l", "-c", &step.script]);
+        cmd
+    };
+    #[cfg(unix)]
+    {
+        // Its own group, so stopping it stops what it started too.
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    if let Some(path) = crate::pty::tool_path() {
+        cmd.env("PATH", path);
+    }
+    let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    crate::platform::hide_console(&mut cmd)
+        .current_dir(cwd)
+        .envs(&step.env)
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone().map_err(|e| e.to_string())?)
+        .stderr(writer);
+    let spawned = cmd.spawn();
+    // The pipe's write ends live in `cmd` too: dropped, so the read ends with
+    // the process.
+    drop(cmd);
+    let mut child = spawned.map_err(|e| format!("{} could not start: {e}", step.name))?;
+    let pid = child.id();
+    if let Some(slot) = app.state::<TaskState>().verifying.lock().unwrap().get_mut(session) {
+        *slot = Some(pid);
+    }
+    let read = std::thread::spawn(move || {
+        let mut kept: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            kept.extend_from_slice(&buf[..n]);
+            if kept.len() > VERIFY_BYTES * 2 {
+                kept.drain(..kept.len() - VERIFY_BYTES);
+            }
+        }
+        kept
+    });
+    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                timed_out = true;
+                crate::platform::kill_tree(pid, Duration::from_secs(3));
+                break child.wait().ok();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    // What it left running in its group would keep the pipe open.
+    #[cfg(unix)]
+    crate::platform::kill_tree(pid, Duration::from_millis(500));
+    let bytes = read.join().unwrap_or_default();
+    if let Some(file) = batch {
+        let _ = std::fs::remove_file(file);
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if timed_out {
+        text.push_str(&format!("\n[Stopped after {} minutes.]\n", VERIFY_TIMEOUT.as_secs() / 60));
+    }
+    Ok((status.and_then(|s| s.code()), text))
+}
+
+/// Run the task's verify configuration against a run's worktree, on a thread
+/// of its own; its result lands in the run store, and the review tab shows it.
+fn verify(app: &AppHandle, root: &Path, id: &str, session: Option<&str>, name: String, steps: Vec<VerifyStep>) -> Result<(), String> {
+    let run = run_for(root, id, session)?;
+    let wt = PathBuf::from(&run.worktree);
+    if !wt.is_dir() {
+        return Err(format!("The run's worktree is gone: {}", run.worktree));
+    }
+    if steps.is_empty() {
+        return Err("Nothing to run.".into());
+    }
+    let dirs = steps.iter().map(|s| inside(&wt, &s.cwd)).collect::<Result<Vec<_>, _>>()?;
+    let state = app.state::<TaskState>();
+    {
+        let mut going = state.verifying.lock().unwrap();
+        if going.contains_key(&run.session) {
+            return Err("Verify is running already.".into());
+        }
+        going.insert(run.session.clone(), None);
+    }
+    let head = Repository::open(&wt)
+        .ok()
+        .and_then(|r| r.head().ok().and_then(|h| h.target()))
+        .map(|o| o.to_string());
+    let _ = update_run(root, id, &run.session, |r| {
+        r.verify = Some(Verify {
+            name: name.clone(),
+            state: "running".into(),
+            exit_code: None,
+            started: now_iso(),
+            ended: None,
+            head,
+            output: String::new(),
+        });
+    });
+    emit_changed(app, root);
+
+    let (app, root, id, session) = (app.clone(), root.to_path_buf(), id.to_string(), run.session);
+    std::thread::spawn(move || {
+        let mut output = String::new();
+        let mut outcome = ("passed", Some(0));
+        let several = steps.len() > 1;
+        for (step, dir) in steps.iter().zip(&dirs) {
+            if several {
+                output.push_str(&format!("$ {}\n", step.name));
+            }
+            match run_script(&app, &session, dir, step) {
+                Ok((code, text)) => {
+                    output.push_str(&text);
+                    if code != Some(0) {
+                        outcome = ("failed", code);
+                        break;
+                    }
+                }
+                Err(e) => {
+                    output.push_str(&e);
+                    outcome = ("error", None);
+                    break;
+                }
+            }
+            // Stopped by the user between steps.
+            if !app.state::<TaskState>().verifying.lock().unwrap().contains_key(&session) {
+                outcome = ("failed", None);
+                break;
+            }
+        }
+        let lines = crate::run_log::plain_lines(&output);
+        let tail = lines[lines.len().saturating_sub(VERIFY_LINES)..].join("\n");
+        let stopped = !app.state::<TaskState>().verifying.lock().unwrap().contains_key(&session);
+        let _ = update_run(&root, &id, &session, |r| {
+            if let Some(v) = r.verify.as_mut() {
+                v.state = outcome.0.into();
+                v.exit_code = outcome.1;
+                v.ended = Some(now_iso());
+                v.output = if stopped { format!("{tail}\n[Stopped.]") } else { tail };
+            }
+        });
+        app.state::<TaskState>().verifying.lock().unwrap().remove(&session);
+        emit_changed(&app, &root);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn task_verify(
+    app: AppHandle,
+    ws: State<'_, Workspace>,
+    root: String,
+    id: String,
+    session: Option<String>,
+    name: String,
+    steps: Vec<VerifyStep>,
+) -> Result<(), String> {
+    let root = task_root(&ws, &root)?;
+    crate::fs::off_thread(move || verify(&app, &root, &id, session.as_deref(), name, steps)).await
+}
+
+/// Stop a run's verify.
+#[tauri::command]
+pub async fn task_verify_stop(app: AppHandle, ws: State<'_, Workspace>, root: String, id: String, session: Option<String>) -> Result<(), String> {
+    let root = task_root(&ws, &root)?;
+    let run = run_for(&root, &id, session.as_deref())?;
+    let pid = app.state::<TaskState>().verifying.lock().unwrap().remove(&run.session).flatten();
+    if let Some(pid) = pid {
+        crate::platform::kill_tree(pid, Duration::from_secs(2));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1773,6 +2499,9 @@ mod tests {
             ended: None,
             outcome: "running".into(),
             cost_usd: None,
+            verify: None,
+            pushed: None,
+            pr_url: None,
         };
         let repo = Repository::open(&repo_dir).unwrap();
         assert!(!work_exists(&wt, Some(&start)));
@@ -1819,5 +2548,48 @@ mod tests {
         assert!(u.criteria[0].done);
         assert!(update_in(&dir, &t.id, &Patch { status: Some("bogus".into()), ..Patch::default() }).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sections_skip_template_comments_and_stop_at_the_next_heading() {
+        let body = "## Goal\nDark diffs.\n\n## Notes\n<!-- Appended by the agent. -->\n- 10:00 Kept the API.\n\n## Out of scope\n- Themes\n";
+        assert_eq!(section_text(body, "goal"), "Dark diffs.");
+        assert_eq!(section_text(body, "notes"), "- 10:00 Kept the API.");
+        assert_eq!(section_text(body, "relevant files"), "");
+    }
+
+    #[test]
+    fn a_pull_request_says_what_the_task_did() {
+        let doc = Doc::parse("---\nid: t_1\ntitle: Dark mode\n---\n## Goal\nDark diffs.\n\n## Acceptance criteria\n- [x] Follows the theme\n- [ ] No hard-coded colours\n\n## Notes\n- Kept the API.\n");
+        let body = pr_body(&Task::from_doc(&doc, Path::new("/p/.aditor/tasks/dark.md")));
+        assert!(body.starts_with("Dark diffs.\n\n## Acceptance criteria\n\n- [x] Follows the theme\n- [ ] No hard-coded colours\n"));
+        assert!(body.contains("## Notes\n\n- Kept the API.\n"));
+        // A bare task still gets a description.
+        let doc = Doc::parse("---\nid: t_2\ntitle: Bare\n---\n");
+        assert_eq!(pr_body(&Task::from_doc(&doc, Path::new("/p/bare.md"))), "Bare");
+    }
+
+    #[test]
+    fn github_remotes_in_every_form() {
+        for url in [
+            "git@github.com:acme/feeds.git",
+            "https://github.com/acme/feeds",
+            "https://github.com/acme/feeds.git/",
+            "ssh://git@github.com/acme/feeds.git",
+            "https://token@github.com/acme/feeds.git",
+        ] {
+            assert_eq!(github_repo(url).as_deref(), Some("https://github.com/acme/feeds"), "{url}");
+        }
+        assert_eq!(github_repo("git@gitlab.com:acme/feeds.git"), None);
+        assert_eq!(github_repo("https://github.com/acme"), None);
+    }
+
+    #[test]
+    fn a_verify_step_stays_in_its_worktree() {
+        let wt = Path::new("/wt");
+        assert_eq!(inside(wt, "").unwrap(), PathBuf::from("/wt/"));
+        assert_eq!(inside(wt, "web/app").unwrap(), PathBuf::from("/wt/web/app"));
+        assert!(inside(wt, "../elsewhere").is_err());
+        assert!(inside(wt, "/etc").is_err());
     }
 }

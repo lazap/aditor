@@ -59,6 +59,8 @@ interface Props {
   /** The backlog task the session implements, as its project root and id. */
   taskRoot?: string;
   taskId?: string;
+  /** The session plans the task rather than implementing it. */
+  taskPlan?: boolean;
   /**
    * Run this instead of `command`. Must keep its identity between renders:
    * like `command`, a new one respawns.
@@ -91,6 +93,7 @@ export function TerminalPane({
   prompt,
   taskRoot,
   taskId,
+  taskPlan,
   run,
   generation,
   focusToken,
@@ -226,7 +229,7 @@ export function TerminalPane({
                 resume,
                 sessionId,
                 prompt,
-                task: taskRoot && taskId ? { root: taskRoot, id: taskId } : null,
+                task: taskRoot && taskId ? { root: taskRoot, id: taskId, plan: !!taskPlan } : null,
               },
               onEvent,
             );
@@ -291,7 +294,7 @@ export function TerminalPane({
       setLiveTerm(null);
       term.dispose();
     };
-  }, [command, cwd, resume, sessionId, prompt, taskRoot, taskId, run, generation, onExit]);
+  }, [command, cwd, resume, sessionId, prompt, taskRoot, taskId, taskPlan, run, generation, onExit]);
 
   // Separate from the spawn effect for the same reason as focus below: turning
   // the setting on or off adds or drops the provider on the live terminal and

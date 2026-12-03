@@ -63,7 +63,7 @@ export function ptySpawn(
     /** A new session's first message. */
     prompt?: string | null;
     /** A backlog task this session implements; the task follows the session. */
-    task?: { root: string; id: string } | null;
+    task?: { root: string; id: string; plan?: boolean } | null;
   },
   onEvent: (event: PtyEvent) => void,
 ): Promise<string> {

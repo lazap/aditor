@@ -22,7 +22,28 @@ export interface Run {
   started: string;
   ended?: string;
   outcome: "running" | "needs_you" | "review" | "merged" | "abandoned";
+  /** What it has cost: recorded when it ended, or so far while it runs. */
   costUsd?: number;
+  verify?: Verify;
+  /** `<remote>/<branch>`, once pushed. */
+  pushed?: string;
+  prUrl?: string;
+  /** Its session is open in Aditor now. */
+  live: boolean;
+  /** Its worktree is still on disk: it can be resumed and reviewed. */
+  present: boolean;
+}
+
+/** The task's verify configuration, run against a run's worktree. */
+export interface Verify {
+  name: string;
+  state: "running" | "passed" | "failed" | "error";
+  exitCode?: number;
+  started: string;
+  ended?: string;
+  /** The worktree's HEAD when it started. */
+  head?: string;
+  output: string;
 }
 
 export interface Criterion {
@@ -53,10 +74,21 @@ export interface Task {
   runs: Run[];
 }
 
+/** A start waiting for a slot. */
+export interface Queued {
+  id: string;
+  mode: string;
+  queued: string;
+}
+
 interface Listing {
   tasks: Task[];
   /** Task id -> the session running it now. */
   live: Record<string, string>;
+  /** Starts waiting for a slot, oldest first. */
+  queued: Queued[];
+  /** Tasks a planning session is open on. */
+  planning: string[];
 }
 
 export interface Draft {
@@ -82,6 +114,27 @@ export interface Started {
   task: Task;
 }
 
+/** What a Start came to: a run to spawn, or a place in the queue. */
+export interface StartOutcome {
+  started: Started | null;
+  queued: number | null;
+}
+
+export interface Pushed {
+  message: string;
+  prUrl: string | null;
+  /** Where to open a pull request by hand, when Aditor could not. */
+  compareUrl: string | null;
+}
+
+/** One configuration of a verify chain, as a shell line. */
+export interface VerifyStep {
+  name: string;
+  script: string;
+  cwd: string;
+  env: Record<string, string>;
+}
+
 export interface ReviewFile {
   path: string;
   status: "added" | "modified" | "deleted" | "renamed";
@@ -97,6 +150,8 @@ export interface Review {
   uncommitted: boolean;
   truncated: boolean;
   live: boolean;
+  /** The worktree's HEAD now. */
+  head: string | null;
 }
 
 /** `tasks://changed`: a project's tasks or runs moved. */
@@ -110,15 +165,30 @@ export const taskCreate = (root: string, draft: Draft) => invoke<Task>("task_cre
 export const taskUpdate = (root: string, id: string, patch: Patch) =>
   invoke<Task>("task_update", { root, id, patch });
 export const taskDelete = (root: string, id: string) => invoke<void>("task_delete", { root, id });
-export const taskStart = (root: string, id: string, mode: "auto" | "reuse" | "fresh") =>
-  invoke<Started>("task_start", { root, id, mode });
-export const taskReview = (root: string, id: string) => invoke<Review>("task_review", { root, id });
-export const taskMerge = (root: string, id: string) => invoke<string>("task_merge", { root, id });
-export const taskCleanup = (root: string, id: string, discard: boolean) =>
-  invoke<string>("task_cleanup", { root, id, discard });
+/** Starts now, or queues behind `limit` runs at work already (0: no limit). */
+export const taskStart = (root: string, id: string, mode: "auto" | "reuse" | "fresh", limit: number) =>
+  invoke<StartOutcome>("task_start", { root, id, mode, limit });
+/** The queue's next start, if a slot is free. */
+export const taskStartNext = (root: string, limit: number) =>
+  invoke<Started | null>("task_start_next", { root, limit });
+export const taskUnqueue = (root: string, id: string) => invoke<void>("task_unqueue", { root, id });
+
+// A run is picked by its session; none is the latest.
+export const taskReview = (root: string, id: string, session: string | null) =>
+  invoke<Review>("task_review", { root, id, session });
+export const taskMerge = (root: string, id: string, session: string | null) =>
+  invoke<string>("task_merge", { root, id, session });
+export const taskCleanup = (root: string, id: string, session: string | null, discard: boolean) =>
+  invoke<string>("task_cleanup", { root, id, session, discard });
 /** "answered", "typed", or "exited" -- then it is the caller's to resume. */
-export const taskSendBack = (root: string, id: string, feedback: string) =>
-  invoke<"answered" | "typed" | "exited">("task_send_back", { root, id, feedback });
+export const taskSendBack = (root: string, id: string, session: string | null, feedback: string) =>
+  invoke<"answered" | "typed" | "exited">("task_send_back", { root, id, session, feedback });
+export const taskPush = (root: string, id: string, session: string | null, pr: boolean) =>
+  invoke<Pushed>("task_push", { root, id, session, pr });
+export const taskVerify = (root: string, id: string, session: string | null, name: string, steps: VerifyStep[]) =>
+  invoke<void>("task_verify", { root, id, session, name, steps });
+export const taskVerifyStop = (root: string, id: string, session: string | null) =>
+  invoke<void>("task_verify_stop", { root, id, session });
 
 export const STATUS_GLYPH: Record<TaskStatus, string> = {
   todo: "○",
@@ -142,6 +212,13 @@ export const STATUS_LABEL: Record<TaskStatus, string> = {
 export const GROUPS: TaskStatus[] = ["needs_you", "in_progress", "review", "todo", "done", "abandoned"];
 
 export const latestRun = (t: Task): Run | null => t.runs[t.runs.length - 1] ?? null;
+
+/** Run `session` of `t`, else its latest. */
+export const runOf = (t: Task, session: string | null | undefined): Run | null =>
+  (session ? t.runs.find((r) => r.session === session) : null) ?? latestRun(t);
+
+/** A run that is done with: merged or discarded. */
+export const settled = (r: Run) => r.outcome === "merged" || r.outcome === "abandoned";
 
 /** Everything the task's runs have cost so far, when any recorded one. */
 export function costOf(t: Task): number | null {
@@ -169,6 +246,20 @@ You are on a branch of your own, in a git worktree. Work through the brief witho
 
 {{task}}`;
 
+/** The prompt a planning session starts with: write the spec, not the code. */
+export const DEFAULT_PLAN_PROMPT = `You are planning backlog task {{task.id}}: **{{task.title}}**, so that a coding agent can later implement it on its own without asking anything. Do not implement it, and do not change any file but the task's.
+
+The task file is {{task.file}}; it reads as below.
+
+1. Read the task, then explore the code it touches until you know what the change involves.
+2. Ask the user with \`ask_user\` about anything the code cannot tell you: one question at a time, with concrete options.
+3. Rewrite the task file's body in place, with these sections: ## Goal (what is true when it is done, in one or two sentences), ## Context (why, decisions already made, links), ## Acceptance criteria (concrete, checkable \`- [ ]\` items), ## Relevant files (one path per item), ## Out of scope. Leave the frontmatter and ## Notes as they are. If the file has an ## Upstream section, it belongs to the ticket: leave it untouched and write yours below it.
+4. If a run configuration checks this work (\`list_runs\` lists them), set it as the task's verify configuration with \`update_task\`.
+5. If the task is too big for one run, propose a split with \`ask_user\`. File each piece the user accepts with \`create_task\`, with a full body in the same sections, and say in this task's Context what went where.
+6. Stop once the spec is written, and tell the user it is ready. Leave the task's status as it is.
+
+{{task}}`;
+
 export function taskContext(t: Task): TaskContext {
   return {
     task: `# ${t.title}\n\n${t.body.trim()}`,
@@ -177,11 +268,15 @@ export function taskContext(t: Task): TaskContext {
     "task.criteria": section(t.body, "acceptance criteria"),
     "task.verify": t.verify ?? "none",
     "task.url": t.url ?? "",
+    "task.file": t.file,
   };
 }
 
 export const taskPrompt = (template: string | null, t: Task) =>
   fillTask(template ?? DEFAULT_TASK_PROMPT, taskContext(t));
+
+export const planPrompt = (template: string | null, t: Task) =>
+  fillTask(template ?? DEFAULT_PLAN_PROMPT, taskContext(t));
 
 /**
  * The project's backlog, kept current: re-read when Aditor changes a task or a
@@ -191,6 +286,8 @@ export const taskPrompt = (template: string | null, t: Task) =>
 export function useBacklog(root: string | null) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [live, setLive] = useState<Record<string, string>>({});
+  const [queued, setQueued] = useState<Queued[]>([]);
+  const [planning, setPlanning] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [token, setToken] = useState(0);
   const refresh = useCallback(() => setToken((t) => t + 1), []);
@@ -203,6 +300,8 @@ export function useBacklog(root: string | null) {
         if (stale) return;
         setTasks(l.tasks);
         setLive(l.live);
+        setQueued(l.queued);
+        setPlanning(l.planning);
         setError(null);
       })
       .catch((e) => !stale && setError(String(e)));
@@ -233,5 +332,5 @@ export function useBacklog(root: string | null) {
   }, [root, refresh]);
 
   const byId = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
-  return { tasks, byId, live, error, refresh, version: token };
+  return { tasks, byId, live, queued, planning, error, refresh, version: token };
 }

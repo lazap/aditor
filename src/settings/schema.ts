@@ -152,6 +152,14 @@ export interface Settings {
    * better default in a later release reaches whoever never changed it.
    */
   taskPrompt: string | null;
+  /** The prompt a planning session on a task starts with; null is
+   *  `DEFAULT_PLAN_PROMPT`, as with `taskPrompt`. */
+  planPrompt: string | null;
+  /**
+   * How many of a project's task runs may be at work at once; a Start beyond
+   * it waits in a queue for a slot. 0 is no limit.
+   */
+  taskConcurrency: number;
 }
 
 export const EMPTY_PROJECT_STATE: ProjectState = {
@@ -196,4 +204,6 @@ export const DEFAULTS: Settings = {
   voice: { model: "large-v3-turbo-q5_0", language: "auto" },
   settingsTab: "general",
   taskPrompt: null,
+  planPrompt: null,
+  taskConcurrency: 3,
 };

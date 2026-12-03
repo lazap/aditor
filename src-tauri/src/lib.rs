@@ -163,6 +163,11 @@ pub fn run() {
             tasks::task_merge,
             tasks::task_cleanup,
             tasks::task_send_back,
+            tasks::task_start_next,
+            tasks::task_unqueue,
+            tasks::task_push,
+            tasks::task_verify,
+            tasks::task_verify_stop,
         ])
         // Agents run in their own process groups, so closing the window does not
         // hang them up -- without this they survive the app that spawned them.

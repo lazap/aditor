@@ -97,6 +97,7 @@ import {
   STATUS_GLYPH,
   TASK_TAB,
   useBacklog,
+  type VerifyStep,
 } from "../tasks/api";
 import { useTaskActions, type TaskHost, type TaskSeed } from "../tasks/useTaskActions";
 
@@ -148,8 +149,9 @@ interface Session {
   attention?: Attention;
   /** A run configuration's process rather than an agent: `agentId` is "run". */
   run?: RunSession;
-  /** A backlog task's run: the task it implements. */
-  task?: { root: string; id: string };
+  /** A backlog task's run: the task it implements -- or, with `plan`, the
+   *  task whose spec it writes. */
+  task?: { root: string; id: string; plan?: boolean };
   /** The id a new Claude Code session takes, fixed before it spawns. */
   sessionId?: string;
   /** A new session's first message. */
@@ -1521,9 +1523,45 @@ export function ProjectView({
     showToast,
   });
   const needsYou = backlog.tasks.filter((t) => t.status === "needs_you").length;
+  /** Task id -> the run its review tab shows, when not the latest. */
+  const [reviewRuns, setReviewRuns] = useState<Record<string, string>>({});
 
-  /** A task, or its review, in a tab beside the sessions and files. */
-  const openTaskTab = useCallback((kind: "task" | "review", id: string) => {
+  // A slot freed -- a run finished, went to review, or the limit went up --
+  // and starts are waiting: the next goes. Every tab on the project may ask;
+  // the backend lets one through per slot.
+  const concurrency = useSetting((s) => s.taskConcurrency);
+  const startNextRef = useRef(tasks.startNext);
+  startNextRef.current = tasks.startNext;
+  useEffect(() => {
+    if (backlog.queued.length > 0) void startNextRef.current();
+  }, [backlog.queued, concurrency]);
+
+  /** A run's verify configuration, with its before-launch steps, as shell lines. */
+  const verifySteps = useCallback(
+    (name: string): VerifyStep[] => {
+      const want = name.trim().toLowerCase();
+      const c = runs.configs.find((o) => o.name.trim().toLowerCase() === want);
+      if (!c) throw new Error(`No run configuration is called “${name}”. Pick one in the task's header.`);
+      const chain = launchChain(runs.configs, c.id);
+      if (!chain || chain.length === 0) {
+        throw new Error("Its before-launch steps run in a circle; fix them in Edit Configurations.");
+      }
+      return chain.map((o) => ({ name: o.name, script: toScript(o, runs.context), cwd: o.cwd, env: o.env }));
+    },
+    [runs.configs, runs.context],
+  );
+
+  /** A task, or its review, in a tab beside the sessions and files. A review
+   *  shows run `session`, else the latest. */
+  const openTaskTab = useCallback((kind: "task" | "review", id: string, session?: string) => {
+    if (kind === "review") {
+      setReviewRuns((prev) => {
+        const next = { ...prev };
+        if (session) next[id] = session;
+        else delete next[id];
+        return next;
+      });
+    }
     const path = (kind === "task" ? TASK_TAB : REVIEW_TAB) + id;
     setFileTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
     setTabLine(null);
@@ -1583,6 +1621,8 @@ export function ProjectView({
         sessionId: seed.sessionId,
         prompt: seed.prompt,
       });
+      setFileShown(null);
+      setAgentFocus((t) => t + 1);
     },
     [claude, addSession, showToast],
   );
@@ -1611,28 +1651,44 @@ export function ProjectView({
       return <div className="empty">This task is no longer in the backlog.</div>;
     }
     if (review) {
+      const session = reviewRuns[id] && t.runs.some((r) => r.session === reviewRuns[id]) ? reviewRuns[id] : null;
       return (
         <TaskReview
           root={taskRoot}
           task={t}
+          session={session}
           refreshToken={backlog.version}
-          onMerge={() => tasks.merge(id)}
-          onSendBack={(feedback) => tasks.sendBack(id, feedback)}
-          onDiscard={() => tasks.discard(id)}
-          onOpenSession={() => void tasks.openSession(id)}
+          onSelectRun={(s) => setReviewRuns((prev) => ({ ...prev, [id]: s }))}
+          onMerge={(s) => tasks.merge(id, s)}
+          onPush={(s, pr) => tasks.push(id, s, pr)}
+          onSendBack={(s, feedback) => tasks.sendBack(id, s, feedback)}
+          onDiscard={(s) => tasks.discard(id, s)}
+          onOpenSession={(s) => void tasks.openSession(id, s)}
+          onVerify={async (s) => {
+            if (!t.verify) throw new Error("Set the task's verify configuration first, in its tab.");
+            await tasks.verify(id, s, t.verify, verifySteps(t.verify));
+          }}
+          onStopVerify={(s) => tasks.stopVerify(id, s)}
         />
       );
     }
+    const queuedAt = backlog.queued.findIndex((q) => q.id === id);
     return (
       <TaskView
         task={t}
         live={!!backlog.live[id]}
+        planning={backlog.planning.includes(id)}
+        queued={queuedAt < 0 ? null : queuedAt + 1}
         canStart={!!claude}
+        verifyOptions={runs.configs.map((c) => c.name)}
         focusToken={tabFocus}
         onCheck={(at, done) => tasks.update(id, { check: { at, done } })}
         onSetStatus={(status) => tasks.update(id, { status })}
         onSetPriority={(priority) => tasks.update(id, { priority })}
+        onSetVerify={(verify) => tasks.update(id, { verify })}
         onStart={(mode) => void tasks.start(id, mode)}
+        onUnqueue={() => tasks.unqueue(id)}
+        onPlan={() => tasks.plan(t)}
         onEdit={() => {
           if (!t.file.startsWith(`${root}/`)) {
             showToast("Edit this task from its project's own tab.", "error");
@@ -1641,8 +1697,9 @@ export function ProjectView({
           setWritable(root, t.file, true);
           openPathRef.current(t.file, "file");
         }}
-        onReview={() => openTaskTab("review", id)}
-        onOpenSession={() => void tasks.openSession(id)}
+        onReview={(session) => openTaskTab("review", id, session)}
+        onOpenSession={(session) => void tasks.openSession(id, session)}
+        onDiscard={(session) => void tasks.discard(id, session).catch((e) => showToast(String(e), "error"))}
         onOpenFile={(rel) => openPathRef.current(`${root}/${rel}`, "file")}
       />
     );
@@ -2135,7 +2192,11 @@ export function ProjectView({
       exited: s.exitCode !== undefined,
       busy: s.status === "busy",
       attention: s.attention ?? null,
-      task: t ? { glyph: STATUS_GLYPH[t.status], status: t.status, title: t.title } : undefined,
+      task: !t
+        ? undefined
+        : s.task?.plan
+          ? { glyph: "✎", status: "plan", title: `Planning: ${t.title}` }
+          : { glyph: STATUS_GLYPH[t.status], status: t.status, title: t.title },
     };
   });
 
@@ -2418,12 +2479,25 @@ export function ProjectView({
                     : null
                 }
                 focusToken={backlogFocus}
+                queued={backlog.queued.map((q) => q.id)}
+                planning={backlog.planning}
                 canStart={!!claude}
                 onNew={() => setCapturing(true)}
                 onOpen={(id) => openTaskTab("task", id)}
                 onStart={(id, background) => void tasks.start(id, { background, fresh: false })}
-                onReview={(id) => openTaskTab("review", id)}
-                onOpenSession={(id) => void tasks.openSession(id)}
+                onPlan={(id) => {
+                  const t = backlog.byId.get(id);
+                  if (t) tasks.plan(t);
+                }}
+                onUnqueue={(id) => tasks.unqueue(id)}
+                onReview={(id) => {
+                  const runs = [...(backlog.byId.get(id)?.runs ?? [])].reverse();
+                  openTaskTab("review", id, runs.find((r) => r.outcome === "review")?.session);
+                }}
+                onOpenSession={(id) => {
+                  const runs = [...(backlog.byId.get(id)?.runs ?? [])].reverse();
+                  void tasks.openSession(id, runs.find((r) => r.live)?.session);
+                }}
                 onSetStatus={(id, status) => tasks.update(id, { status })}
                 onTrash={(id) => void trashTask(id)}
               />
@@ -2548,10 +2622,14 @@ export function ProjectView({
       {pushing && <PushDialog root={root} onPush={push} onCancel={() => setPushing(false)} />}
       {capturing && (
         <TaskCapture
-          onAdd={async (title, detail, open) => {
+          canPlan={!!claude}
+          onAdd={async (title, detail, then) => {
             const t = await tasks.create(title, detail);
-            if (open) openTaskTab("task", t.id);
-            else showToast(`Added “${t.title}” to the backlog.`);
+            if (then === "open") openTaskTab("task", t.id);
+            else if (then === "plan") {
+              openTaskTab("task", t.id);
+              tasks.plan(t);
+            } else showToast(`Added “${t.title}” to the backlog.`);
           }}
           onClose={() => setCapturing(false)}
         />
@@ -2624,6 +2702,7 @@ function SessionPane({
         prompt={session.prompt}
         taskRoot={session.task?.root}
         taskId={session.task?.id}
+        taskPlan={session.task?.plan}
         run={session.run?.spec}
         generation={session.generation}
         focusToken={focusToken}

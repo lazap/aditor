@@ -13,7 +13,8 @@ interface Props {
  * -- and each reads the same field, so they cannot drift apart.
  */
 export function GeneralTab({ onNote }: Props) {
-  const { layout, keyboardMode, terminalFileLinks, compactPackages, notifications } = useSettings();
+  const { layout, keyboardMode, terminalFileLinks, compactPackages, notifications, taskConcurrency } =
+    useSettings();
   const notify = (next: Partial<typeof notifications>) =>
     patch({ notifications: { ...notifications, ...next } });
 
@@ -230,6 +231,30 @@ export function GeneralTab({ onNote }: Props) {
         >
           {layout.insightOpen ? "On" : "Off"}
         </button>
+      </div>
+
+      <div className="picker-section-label">Backlog</div>
+      <div className="setting-row">
+        <span className="setting-label">
+          Task runs at once
+          <span className="setting-sub">
+            How many of a project's tasks agents work on at the same time. A
+            Start beyond it waits in a queue and begins when a run finishes or
+            goes to review.
+          </span>
+        </span>
+        <div className="seg">
+          {[1, 2, 3, 5, 0].map((n) => (
+            <button
+              key={n}
+              className="seg-btn"
+              data-active={taskConcurrency === n}
+              onClick={() => patch({ taskConcurrency: n })}
+            >
+              {n === 0 ? "No limit" : n}
+            </button>
+          ))}
+        </div>
       </div>
 
       <VoiceSection onNote={onNote} />

@@ -7,10 +7,27 @@ import {
   type PromptTemplate,
 } from "../../templates/registry";
 import { scan } from "../../templates/placeholders";
-import { DEFAULT_TASK_PROMPT } from "../../tasks/api";
+import { DEFAULT_PLAN_PROMPT, DEFAULT_TASK_PROMPT } from "../../tasks/api";
 
-/** The row for the backlog's handoff prompt, which is not a template. */
-const TASK_PROMPT = "__task";
+/** The backlog's own prompts, which are not templates: rows of their own. */
+const BACKLOG_PROMPTS = {
+  __task: {
+    name: "Backlog task handoff",
+    summary: "What a task's run starts with",
+    label: "Prompt a task's run starts with",
+    key: "taskPrompt",
+    builtIn: DEFAULT_TASK_PROMPT,
+  },
+  __plan: {
+    name: "Backlog task planning",
+    summary: "What Plan starts a session with",
+    label: "Prompt a planning session starts with",
+    key: "planPrompt",
+    builtIn: DEFAULT_PLAN_PROMPT,
+  },
+} as const;
+type BacklogPromptId = keyof typeof BACKLOG_PROMPTS;
+const isBacklogPrompt = (id: string | null): id is BacklogPromptId => !!id && id in BACKLOG_PROMPTS;
 
 interface Props {
   onNote(note: string | null): void;
@@ -29,7 +46,8 @@ function summarize(body: string): string {
  * is what keeps that from being a disk write per keystroke.
  */
 export function TemplatesTab({ onNote }: Props) {
-  const { templates, taskPrompt } = useSettings();
+  const all = useSettings();
+  const { templates } = all;
   const [selectedId, setSelectedId] = useState<string | null>(
     templates[0]?.id ?? null,
   );
@@ -38,7 +56,7 @@ export function TemplatesTab({ onNote }: Props) {
   // A template deleted from under the selection, or a list that arrived empty.
   const selected = templates.find((t) => t.id === selectedId) ?? null;
   useEffect(() => {
-    if (!selected && selectedId !== TASK_PROMPT && templates.length > 0) setSelectedId(templates[0].id);
+    if (!selected && !isBacklogPrompt(selectedId) && templates.length > 0) setSelectedId(templates[0].id);
   }, [selected, selectedId, templates]);
 
   const write = (next: PromptTemplate[]) => patch({ templates: next });
@@ -121,50 +139,27 @@ export function TemplatesTab({ onNote }: Props) {
         <button className="template-add" onClick={add}>
           + New template
         </button>
-        <button
-          className="template-row"
-          role="option"
-          aria-selected={selectedId === TASK_PROMPT}
-          data-selected={selectedId === TASK_PROMPT}
-          onClick={() => {
-            onNote(null);
-            setSelectedId(TASK_PROMPT);
-          }}
-        >
-          <span className="template-name">Backlog task handoff</span>
-          <span className="template-summary">What a task's run starts with</span>
-        </button>
+        {(Object.keys(BACKLOG_PROMPTS) as BacklogPromptId[]).map((id) => (
+          <button
+            key={id}
+            className="template-row"
+            role="option"
+            aria-selected={selectedId === id}
+            data-selected={selectedId === id}
+            onClick={() => {
+              onNote(null);
+              setSelectedId(id);
+            }}
+          >
+            <span className="template-name">{BACKLOG_PROMPTS[id].name}</span>
+            <span className="template-summary">{BACKLOG_PROMPTS[id].summary}</span>
+          </button>
+        ))}
       </div>
 
       <div className="template-editor">
-        {selectedId === TASK_PROMPT ? (
-          <>
-            <label className="template-field template-field-grow">
-              <span className="template-field-label">Prompt a task's run starts with</span>
-              <textarea
-                className="template-body"
-                value={taskPrompt ?? DEFAULT_TASK_PROMPT}
-                spellCheck={false}
-                onChange={(e) =>
-                  patch({ taskPrompt: e.target.value === DEFAULT_TASK_PROMPT ? null : e.target.value })
-                }
-              />
-            </label>
-            <p className="template-legend">
-              <code>{"{{task}}"}</code> is the whole task file, <code>{"{{task.title}}"}</code>{" "}
-              <code>{"{{task.id}}"}</code> <code>{"{{task.criteria}}"}</code>{" "}
-              <code>{"{{task.verify}}"}</code> <code>{"{{task.url}}"}</code> its parts.
-            </p>
-            <div className="template-actions">
-              <button
-                className="template-act"
-                disabled={taskPrompt === null}
-                onClick={() => patch({ taskPrompt: null })}
-              >
-                Use the built-in prompt
-              </button>
-            </div>
-          </>
+        {isBacklogPrompt(selectedId) ? (
+          <BacklogPromptEditor id={selectedId} value={all[BACKLOG_PROMPTS[selectedId].key]} />
         ) : selected ? (
           <>
             <label className="template-field">
@@ -244,5 +239,33 @@ export function TemplatesTab({ onNote }: Props) {
         </button>
       </div>
     </div>
+  );
+}
+
+/** One of the backlog's prompts; null is its built-in text. */
+function BacklogPromptEditor({ id, value }: { id: BacklogPromptId; value: string | null }) {
+  const { label, key, builtIn } = BACKLOG_PROMPTS[id];
+  return (
+    <>
+      <label className="template-field template-field-grow">
+        <span className="template-field-label">{label}</span>
+        <textarea
+          className="template-body"
+          value={value ?? builtIn}
+          spellCheck={false}
+          onChange={(e) => patch({ [key]: e.target.value === builtIn ? null : e.target.value })}
+        />
+      </label>
+      <p className="template-legend">
+        <code>{"{{task}}"}</code> is the whole task file, <code>{"{{task.title}}"}</code>{" "}
+        <code>{"{{task.id}}"}</code> <code>{"{{task.criteria}}"}</code> <code>{"{{task.verify}}"}</code>{" "}
+        <code>{"{{task.url}}"}</code> <code>{"{{task.file}}"}</code> its parts.
+      </p>
+      <div className="template-actions">
+        <button className="template-act" disabled={value === null} onClick={() => patch({ [key]: null })}>
+          Use the built-in prompt
+        </button>
+      </div>
+    </>
   );
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fillTask, section } from "../templates/placeholders";
-import { DEFAULT_TASK_PROMPT, taskPrompt, type Task } from "./api";
+import { DEFAULT_PLAN_PROMPT, DEFAULT_TASK_PROMPT, planPrompt, runOf, taskPrompt, type Run, type Task } from "./api";
 
 const task: Task = {
   id: "t_7f3k2q",
@@ -30,6 +30,7 @@ describe("task placeholders", () => {
       "task.criteria": "",
       "task.verify": "",
       "task.url": "",
+      "task.file": "",
     });
     expect(out).toBe("t_1 T {{file}} {{?why}} {{task.nope}}");
   });
@@ -52,5 +53,35 @@ describe("task placeholders", () => {
       "Do - [ ] Follows the theme\n- [x] No hard-coded colours",
     );
     expect(DEFAULT_TASK_PROMPT).toContain("request_review");
+  });
+});
+
+describe("planning and runs", () => {
+  it("build the planning prompt, naming the file to rewrite", () => {
+    const p = planPrompt(null, task);
+    expect(p).toContain("You are planning backlog task t_7f3k2q");
+    expect(p).toContain("The task file is /p/.aditor/tasks/dark-mode.md");
+    expect(p).toContain("create_task");
+    expect(p).not.toContain("{{");
+    expect(DEFAULT_PLAN_PROMPT).toContain("Do not implement it");
+  });
+
+  it("pick a run by its session, else the latest", () => {
+    const run = (session: string): Run => ({
+      session,
+      agent: "claude",
+      branch: `task/${session}`,
+      base: "main",
+      worktree: `/wt/${session}`,
+      started: "2026-12-02T10:00:00Z",
+      outcome: "review",
+      live: false,
+      present: true,
+    });
+    const t = { ...task, runs: [run("a"), run("b")] };
+    expect(runOf(t, "a")?.session).toBe("a");
+    expect(runOf(t, null)?.session).toBe("b");
+    expect(runOf(t, "gone")?.session).toBe("b");
+    expect(runOf(task, null)).toBeNull();
   });
 });

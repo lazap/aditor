@@ -323,6 +323,14 @@ export function normalize(raw: unknown): { value: Settings; changed: boolean } {
         ? src.settingsTab
         : DEFAULTS.settingsTab,
     taskPrompt: typeof src.taskPrompt === "string" && src.taskPrompt.trim() ? src.taskPrompt : null,
+    planPrompt: typeof src.planPrompt === "string" && src.planPrompt.trim() ? src.planPrompt : null,
+    taskConcurrency:
+      typeof src.taskConcurrency === "number" &&
+      Number.isInteger(src.taskConcurrency) &&
+      src.taskConcurrency >= 0 &&
+      src.taskConcurrency <= 20
+        ? src.taskConcurrency
+        : DEFAULTS.taskConcurrency,
   };
 
   // Before custom themes, appearance named the theme itself.

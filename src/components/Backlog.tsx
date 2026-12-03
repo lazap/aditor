@@ -15,7 +15,8 @@ import {
 /** The step a task's row offers as its one button. */
 type Step = "start" | "review" | "session";
 
-function nextStep(t: Task, live: boolean): Step | null {
+function nextStep(t: Task, live: boolean, queued: boolean): Step | null {
+  if (queued) return null;
   if (t.status === "review") return "review";
   if (live || t.status === "in_progress" || t.status === "needs_you") return "session";
   if (t.status === "todo" || t.status === "abandoned") return "start";
@@ -33,11 +34,17 @@ interface Props {
   selected: string | null;
   /** Bumped to put the keyboard in the list. */
   focusToken: number;
+  /** Tasks waiting for a slot to start in, oldest first. */
+  queued: string[];
+  /** Tasks a planning session is open on. */
+  planning: string[];
   /** Claude Code is what runs a task; without it, Start is offered disabled. */
   canStart: boolean;
   onNew(): void;
   onOpen(id: string): void;
   onStart(id: string, background: boolean): void;
+  onPlan(id: string): void;
+  onUnqueue(id: string): void;
   onReview(id: string): void;
   onOpenSession(id: string): void;
   onSetStatus(id: string, status: TaskStatus): void;
@@ -55,10 +62,14 @@ export function Backlog({
   error,
   selected,
   focusToken,
+  queued,
+  planning,
   canStart,
   onNew,
   onOpen,
   onStart,
+  onPlan,
+  onUnqueue,
   onReview,
   onOpenSession,
   onSetStatus,
@@ -118,7 +129,17 @@ export function Backlog({
   const menuFor = (t: Task): MenuItem[] => {
     const isLive = !!live[t.id];
     const items: MenuItem[] = [{ label: "Open", run: () => onOpen(t.id) }];
-    if (t.status === "todo" || t.status === "abandoned" || t.status === "review" || t.status === "done") {
+    if (t.status === "todo" || t.status === "abandoned") {
+      items.push({
+        label: "Plan",
+        hint: "write the spec with Claude Code",
+        run: () => onPlan(t.id),
+        disabled: !canStart || planning.includes(t.id),
+      });
+    }
+    if (queued.includes(t.id)) {
+      items.push({ label: "Remove from queue", run: () => onUnqueue(t.id) });
+    } else if (t.status === "todo" || t.status === "abandoned" || t.status === "review" || t.status === "done") {
       items.push(
         { label: "Start", run: () => onStart(t.id, false), disabled: !canStart || isLive },
         { label: "Start in background", run: () => onStart(t.id, true), disabled: !canStart || isLive },
@@ -215,7 +236,8 @@ export function Backlog({
               </button>
               {!isFolded &&
                 g.tasks.map((t) => {
-                  const step = nextStep(t, !!live[t.id]);
+                  const at = queued.indexOf(t.id);
+                  const step = nextStep(t, !!live[t.id], at >= 0);
                   const cost = costOf(t);
                   return (
                     <div
@@ -248,6 +270,16 @@ export function Backlog({
                           {l}
                         </span>
                       ))}
+                      {planning.includes(t.id) && (
+                        <span className="backlog-badge" title="A planning session is writing its spec">
+                          planning
+                        </span>
+                      )}
+                      {at >= 0 && (
+                        <span className="backlog-badge" title="Starts when a task run finishes">
+                          queued #{at + 1}
+                        </span>
+                      )}
                       {cost !== null && <span className="backlog-cost">{formatCost(cost)}</span>}
                       {step && (step !== "start" || canStart) && (
                         <button

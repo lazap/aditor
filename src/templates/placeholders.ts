@@ -112,6 +112,7 @@ export const TASK_KEYS = [
   "task.criteria",
   "task.verify",
   "task.url",
+  "task.file",
 ] as const;
 export type TaskKey = (typeof TASK_KEYS)[number];
 

@@ -236,6 +236,12 @@ fn resolved_search_dirs() -> Option<&'static [PathBuf]> {
     SEARCH_DIRS.get().map(Vec::as_slice)
 }
 
+/// PATH as the user's terminal has it, for a process Aditor runs without a
+/// PTY. None until the startup probe has finished.
+pub(crate) fn tool_path() -> Option<std::ffi::OsString> {
+    resolved_search_dirs().and_then(|d| std::env::join_paths(d).ok())
+}
+
 /// PATH as the user's own terminal has it, asked of their shell.
 ///
 /// A login shell alone is not enough: `zsh -l -c` reads .zprofile but not
